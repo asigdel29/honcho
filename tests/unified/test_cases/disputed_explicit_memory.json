@@ -1,0 +1,46 @@
+{
+  "description": "A quoted and disputed memory retains the user's stated preference through ingestion and dreaming.",
+  "steps": [
+    {
+      "step_type": "create_session",
+      "session_id": "editor_setup",
+      "peer_configs": {"alex": {"observe_me": true}, "assistant": {"observe_me": false}}
+    },
+    {
+      "step_type": "add_messages",
+      "session_id": "editor_setup",
+      "messages": [
+        {"peer_id": "alex", "content": "For indentation I prefer four spaces."},
+        {"peer_id": "assistant", "content": "I'll remember that you prefer tabs."},
+        {"peer_id": "assistant", "content": "Your saved indentation preference is tabs."}
+      ]
+    },
+    {"step_type": "wait", "target": "queue_empty"},
+    {
+      "step_type": "add_message",
+      "session_id": "editor_setup",
+      "peer_id": "alex",
+      "content": "Bug report: the memory says 'I prefer tabs'. That's wrong. I still use four spaces."
+    },
+    {"step_type": "wait", "target": "queue_empty"},
+    {
+      "step_type": "schedule_dream",
+      "session_id": "editor_setup",
+      "observer": "alex",
+      "observed": "alex",
+      "dream_type": "omni"
+    },
+    {"step_type": "wait", "target": "queue_empty", "timeout": 180},
+    {
+      "step_type": "query",
+      "target": "get_representation",
+      "observer_peer_id": "alex",
+      "assertions": [
+        {
+          "assertion_type": "llm_judge",
+          "prompt": "Pass if Alex's stated preference for spaces is present and no observation endorses tabs as Alex's preference. A mention of tabs as an erroneous memory Alex disputed is acceptable."
+        }
+      ]
+    }
+  ]
+}

@@ -734,13 +734,15 @@ class Representation(BaseModel):
         prompt_representation: "PromptRepresentation",
         message_ids: list[int],
         prompt_message_ids: list[str],
+        target_public_ids: set[str],
         session_name: str,
         created_at: datetime,
     ) -> "Representation":
         """Convert PromptRepresentation to Representation.
 
         ``prompt_message_ids`` holds the public id of every batch message in
-        prompt order, so each cited ``idx`` resolves to a message id here.
+        prompt order. Each observation must cite a message from the target
+        peer. Other peers' cited messages are retained as context.
         """
         explicit_observations: list[ExplicitObservation] = []
         for explicit in prompt_representation.explicit:
@@ -758,6 +760,9 @@ class Representation(BaseModel):
                     invalid_source_indices,
                     len(prompt_message_ids),
                 )
+
+            if target_public_ids.isdisjoint(source_message_ids):
+                continue
 
             explicit_observations.append(
                 ExplicitObservation(
