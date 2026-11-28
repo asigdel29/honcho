@@ -8,25 +8,72 @@ embeddings to the vector store on a rolling basis, healing any missed writes.
 import datetime
 import logging
 import time
+from collections.abc import Generator, Iterable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, Protocol, TypeVar, cast
 
-from sqlalchemy import and_, delete, select, update
+import sentry_sdk
+from sqlalchemy import and_, delete, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import InstrumentedAttribute
+from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.functions import func
 
 from src import models
 from src.config import settings
-from src.dependencies import tracked_db
+from src.db import tenant_context
+from src.dependencies import service_db
 from src.embedding_client import embedding_client
+from src.exceptions import VectorNamespaceUnresolved, VectorStoreError
+from src.telemetry.events import EmbeddingCallPurpose
+from src.utils.types import embedding_call_purpose
 from src.vector_store import VectorRecord, VectorStore, get_external_vector_store
+from src.vector_store.tenant_namespace import prefix_for_tenant
 
 logger = logging.getLogger(__name__)
 
 # Constants
 RECONCILIATION_BATCH_SIZE = 50
+MESSAGE_CANDIDATE_FANOUT = 10
 RECONCILIATION_TIME_BUDGET_SECONDS = 240  # Leave headroom for other maintenance work
-MAX_SYNC_ATTEMPTS = 5  # After this many failures, mark as failed
+MAX_SYNC_ATTEMPTS = 20  # After this many failures, mark as failed
+# Flat wait between sync attempts. With MAX_SYNC_ATTEMPTS=20 this gives ~3 hours
+# of outage headroom before a row is marked failed.
+SYNC_BACKOFF = datetime.timedelta(minutes=10)
+
+
+def backoff_eligible(
+    last_sync_at: InstrumentedAttribute[datetime.datetime | None],
+) -> ColumnElement[bool]:
+    """Rows are eligible for sync if never attempted or past the backoff window."""
+    return or_(
+        last_sync_at.is_(None),
+        last_sync_at < func.now() - SYNC_BACKOFF,
+    )
+
+
+async def has_pending_work(db: AsyncSession) -> bool:
+    """True when a reconciliation cycle would find something to sync or clean up."""
+    cutoff = datetime.datetime.now(datetime.UTC) - datetime.timedelta(minutes=5)
+    checks = [
+        select(models.MessageEmbedding.id).where(
+            models.MessageEmbedding.sync_state == "pending",
+            backoff_eligible(models.MessageEmbedding.last_sync_at),
+        ),
+        select(models.Document.id).where(
+            models.Document.deleted_at.is_not(None), models.Document.deleted_at < cutoff
+        ),
+    ]
+    if get_external_vector_store() is not None:
+        checks.append(
+            select(models.Document.id).where(
+                models.Document.deleted_at.is_(None),
+                models.Document.sync_state == "pending",
+                backoff_eligible(models.Document.last_sync_at),
+            )
+        )
+    return any([await db.scalar(c.limit(1)) is not None for c in checks])
 
 
 @dataclass
@@ -72,6 +119,7 @@ async def _get_documents_needing_sync(
             and_(
                 models.Document.deleted_at.is_(None),
                 models.Document.sync_state == "pending",  # Only pending items
+                backoff_eligible(models.Document.last_sync_at),
             )
         )
         .order_by(models.Document.last_sync_at.asc().nullsfirst())
@@ -90,23 +138,75 @@ async def _get_message_embeddings_needing_sync(
     """
     Get pending message embeddings that need to be synced to the vector store.
 
-    Returns only pending embeddings (with full data including embedding vectors).
-    The batch_size limits the number of embeddings returned.
+    Claims up to `batch_size` distinct message_ids that have at least one
+    eligible pending row, then loads ALL pending rows for those message_ids.
+    This guarantees a single message's chunks are always processed together in
+    one batch, which keeps vector-ID assignment (`{message_id}_{chunk_index}`,
+    derived from row-id ordering) stable across reconciler cycles.
 
-    Uses FOR UPDATE SKIP LOCKED to prevent concurrent processing and
-    orders by last_sync_at (nulls first) to prioritize never-synced records.
+    Uses FOR UPDATE SKIP LOCKED on the per-row claim so concurrent reconcilers
+    don't double-process the same chunks.
 
     Note: "synced" = done forever, "failed" = permanent failure (manual intervention)
     """
-    stmt = (
-        select(models.MessageEmbedding)
-        .where(models.MessageEmbedding.sync_state == "pending")
+    # Step 1: pick distinct messages, as (tenant_id, message_id), with at least
+    # one eligible pending row, prioritizing those with the oldest last_sync_at.
+    # The key has tenant_id: the reconciler reads every tenant, and a message_id
+    # alone does not identify one tenant's message. The candidates come from
+    # an index-ordered walk of the oldest eligible rows, capped at
+    # batch_size * MESSAGE_CANDIDATE_FANOUT, so the aggregate never covers the
+    # whole pending set. A message's first appearance in that walk is its
+    # oldest chunk, so the order matches grouping over every pending row.
+    candidates = (
+        select(
+            models.MessageEmbedding.tenant_id,
+            models.MessageEmbedding.message_id,
+            models.MessageEmbedding.last_sync_at,
+        )
+        .where(
+            and_(
+                models.MessageEmbedding.sync_state == "pending",
+                backoff_eligible(models.MessageEmbedding.last_sync_at),
+            )
+        )
         .order_by(models.MessageEmbedding.last_sync_at.asc().nullsfirst())
+        .limit(batch_size * MESSAGE_CANDIDATE_FANOUT)
+        .subquery()
+    )
+    msg_id_stmt = (
+        select(
+            candidates.c.tenant_id,
+            candidates.c.message_id,
+            func.min(candidates.c.last_sync_at).label("oldest_attempt"),
+        )
+        .group_by(candidates.c.tenant_id, candidates.c.message_id)
+        .order_by(func.min(candidates.c.last_sync_at).asc().nullsfirst())
         .limit(batch_size)
+    )
+    msg_id_rows = (await db.execute(msg_id_stmt)).all()
+    message_keys = [(row[0], row[1]) for row in msg_id_rows]
+    if not message_keys:
+        return []
+
+    # Step 2: claim all pending rows for those messages. Skip rows another
+    # reconciler holds; if we can't claim every chunk of a message right now,
+    # the message will be retried next cycle.
+    rows_stmt = (
+        select(models.MessageEmbedding)
+        .where(
+            and_(
+                tuple_(
+                    models.MessageEmbedding.tenant_id,
+                    models.MessageEmbedding.message_id,
+                ).in_(message_keys),
+                models.MessageEmbedding.sync_state == "pending",
+                backoff_eligible(models.MessageEmbedding.last_sync_at),
+            )
+        )
+        .order_by(models.MessageEmbedding.message_id, models.MessageEmbedding.id)
         .with_for_update(skip_locked=True)
     )
-
-    result = await db.execute(stmt)
+    result = await db.execute(rows_stmt)
     return list(result.scalars().all())
 
 
@@ -120,8 +220,10 @@ async def _bump_document_sync_attempts(
     for doc in documents:
         new_attempts = doc.sync_attempts + 1
         new_state = "failed" if new_attempts >= MAX_SYNC_ATTEMPTS else "pending"
+        # ai: tenant_id on every by-id write here — the PK is (tenant_id, id), so an id-only predicate can't seek it and reads every partition's index
         await db.execute(
             update(models.Document)
+            .where(models.Document.tenant_id == doc.tenant_id)
             .where(models.Document.id == doc.id)
             .values(
                 sync_state=new_state,
@@ -144,6 +246,7 @@ async def _bump_message_embedding_sync_attempts(
 
         await db.execute(
             update(models.MessageEmbedding)
+            .where(models.MessageEmbedding.tenant_id == emb.tenant_id)
             .where(models.MessageEmbedding.id == emb.id)
             .values(
                 sync_state=new_state,
@@ -151,6 +254,143 @@ async def _bump_message_embedding_sync_attempts(
                 last_sync_at=func.now(),
             )
         )
+
+
+async def compute_chunk_positions(
+    db: AsyncSession, message_keys: Sequence[tuple[str, str]]
+) -> dict[tuple[str, int], int]:
+    """Map each MessageEmbedding row's ``(tenant_id, id)`` to its 0-indexed chunk
+    position within its message.
+
+    Positions are derived from the full set of sibling rows for each message,
+    ordered by ``(message_id, id)`` — never from a partial subset — so the
+    ``{message_id}_{chunk_position}`` vector id stays stable no matter which
+    rows a given caller claimed. Shared by the reconciler and the immediate
+    embed path so the two writers always agree on vector ids.
+
+    ``message_keys`` are ``(tenant_id, message_id)`` pairs: the reconciler reads
+    every tenant, and a message_id alone does not identify one tenant's message.
+    """
+    if not message_keys:
+        return {}
+
+    # region ai
+    # Keyed by tenant as well as id: the PK is (tenant_id, id), so two tenants can
+    # hold the same numeric id (e.g. datasets imported from dedicated instances),
+    # and the reconciler calls this across tenants.
+    # endregion
+    sibling_stmt = (
+        select(
+            models.MessageEmbedding.tenant_id,
+            models.MessageEmbedding.id,
+            models.MessageEmbedding.message_id,
+        )
+        .where(
+            tuple_(
+                models.MessageEmbedding.tenant_id, models.MessageEmbedding.message_id
+            ).in_(list(message_keys))
+        )
+        .order_by(models.MessageEmbedding.message_id, models.MessageEmbedding.id)
+    )
+    sibling_rows = (await db.execute(sibling_stmt)).all()
+
+    embs_by_message: dict[tuple[str, str], list[int]] = {}
+    for tenant_id, emb_id, msg_id in sibling_rows:
+        embs_by_message.setdefault((tenant_id, msg_id), []).append(emb_id)
+
+    chunk_position: dict[tuple[str, int], int] = {}
+    for (tenant_id, _), emb_ids in embs_by_message.items():
+        for pos, emb_id in enumerate(emb_ids):
+            chunk_position[(tenant_id, emb_id)] = pos
+    return chunk_position
+
+
+def build_message_vector_record(
+    *,
+    message_id: str,
+    chunk_position: int,
+    session_name: str | None,
+    peer_name: str | None,
+    embedding: list[float],
+) -> VectorRecord:
+    """Build the external-store record for one message-embedding chunk.
+
+    Single source of the ``{message_id}_{chunk_position}`` vector id and the
+    metadata shape, shared by the reconciler and the immediate embed path.
+    """
+    return VectorRecord(
+        id=f"{message_id}_{chunk_position}",
+        embedding=[float(x) for x in embedding],
+        metadata={
+            "message_id": message_id,
+            "session_name": session_name,
+            "peer_name": peer_name,
+        },
+    )
+
+
+class _TenantRow(Protocol):
+    tenant_id: Any
+
+
+_RowT = TypeVar("_RowT", bound=_TenantRow)
+
+
+def _tenant_groups(rows: Sequence[_RowT]) -> list[tuple[str | None, list[_RowT]]]:
+    """Split rows into per-tenant groups, in first-seen order; one group flag-off."""
+    # region ai
+    # The reconciler works across tenants, but an embedding call is billable to
+    # one. Grouping lets each call run with its tenant bound, so the telemetry it
+    # emits carries that tenant instead of arriving untenanted. Flag-off there is
+    # one tenant and the call stays a single batch, exactly as before.
+    # endregion
+    if not settings.MULTI_TENANT:
+        return [(None, list(rows))]
+    groups: dict[str, list[_RowT]] = {}
+    for row in rows:
+        groups.setdefault(row.tenant_id, []).append(row)
+    return list(groups.items())
+
+
+@contextmanager
+def _bound_tenant(tenant_id: str | None) -> Generator[None]:
+    """Bind ``tenant_context`` for the block; a no-op for ``None``."""
+    if tenant_id is None:
+        yield
+        return
+    token = tenant_context.set(tenant_id)
+    try:
+        yield
+    finally:
+        tenant_context.reset(token)
+
+
+async def _resolve_prefixes(
+    db: AsyncSession, tenant_ids: Iterable[str], noun: str
+) -> dict[str, str | None]:
+    """Each tenant's vector namespace prefix, or None when it can't be resolved."""
+    # region ai
+    # Resolved once per tenant and before any embedding call: in external-only
+    # mode an unresolvable tenant's rows have nowhere to go, so embedding them
+    # would be billed and thrown away on every retry. Contained per tenant rather
+    # than per batch: this selection spans every tenant, so one unresolvable
+    # tenant (no key yet, or a failed read) must not raise here and roll back the
+    # batch before any row's attempt counter moved, or its rows would stay
+    # pending, sort to the front of the next batch and wedge it forever. Its rows
+    # go into the same backoff accounting as any other persistent failure.
+    # endregion
+    prefixes: dict[str, str | None] = {}
+    for tenant_id in tenant_ids:
+        if tenant_id in prefixes:
+            continue
+        try:
+            prefixes[tenant_id] = await prefix_for_tenant(tenant_id, db)
+        except (VectorNamespaceUnresolved, VectorStoreError):
+            logger.warning(
+                "No vector namespace for tenant %s; deferring its %s", tenant_id, noun
+            )
+            prefixes[tenant_id] = None
+    return prefixes
 
 
 async def _sync_documents(
@@ -179,46 +419,82 @@ async def _sync_documents(
         settings.VECTOR_STORE.TYPE == "pgvector" or not settings.VECTOR_STORE.MIGRATED
     )
 
-    # Step 1: Re-embed documents missing embeddings in postgres (cases 2 & 3)
+    prefixes = await _resolve_prefixes(
+        db, (doc.tenant_id for doc in documents), "documents"
+    )
+
+    # Step 1: Re-embed documents missing embeddings in postgres (cases 2 & 3).
+    # External-only, skip rows whose tenant has no namespace (step 2 defers them).
     docs_needing_embed = [
-        doc for doc in documents if cast(list[float] | None, doc.embedding) is None
+        doc
+        for doc in documents
+        if cast(list[float] | None, doc.embedding) is None
+        and (store_in_postgres or prefixes[doc.tenant_id] is not None)
     ]
-    freshly_embedded: dict[str, list[float]] = {}
+    # ai: keyed by (tenant_id, id), the PK — this batch spans tenants, and id alone is unique only within one
+    freshly_embedded: dict[tuple[str, str], list[float]] = {}
 
-    if docs_needing_embed:
+    for tenant_id, group in _tenant_groups(docs_needing_embed):
         try:
-            contents = [doc.content for doc in docs_needing_embed]
-            new_embeddings = await embedding_client.simple_batch_embed(contents)
+            contents = [doc.content for doc in group]
+            with (
+                _bound_tenant(tenant_id),
+                embedding_call_purpose(
+                    EmbeddingCallPurpose.VECTOR_SYNC.value,
+                    parent_category="reconciliation",
+                ),
+            ):
+                new_embeddings = await embedding_client.simple_batch_embed(
+                    contents, on_oversize="truncate"
+                )
 
-            if len(new_embeddings) != len(docs_needing_embed):
+            if len(new_embeddings) != len(group):
                 logger.warning(
                     "Re-embedded %s/%s documents; remaining will be retried",
                     len(new_embeddings),
-                    len(docs_needing_embed),
+                    len(group),
                 )
 
-            for doc, emb in zip(docs_needing_embed, new_embeddings, strict=False):
-                freshly_embedded[doc.id] = emb
+            for doc, emb in zip(group, new_embeddings, strict=False):
+                freshly_embedded[(doc.tenant_id, doc.id)] = emb
                 if store_in_postgres:
                     doc.embedding = emb
         except Exception:
-            logger.exception("Failed to re-embed %s documents", len(docs_needing_embed))
+            logger.exception("Failed to re-embed %s documents", len(group))
 
     # Mark documents that failed to get an embedding
     failed_to_embed = [
-        doc for doc in docs_needing_embed if doc.id not in freshly_embedded
+        doc
+        for doc in docs_needing_embed
+        if (doc.tenant_id, doc.id) not in freshly_embedded
     ]
     if failed_to_embed:
         await _bump_document_sync_attempts(db, failed_to_embed)
         failed_count += len(failed_to_embed)
 
-    # Step 2: Build vector records and upsert to external store (all cases)
+    # Step 2: Build vector records and upsert to external store (all cases).
+    # A row that already failed to embed was bumped above; don't bump it twice.
+    already_bumped = {(doc.tenant_id, doc.id) for doc in failed_to_embed}
     by_namespace: dict[str, list[models.Document]] = {}
+    unresolved: list[models.Document] = []
     for doc in documents:
-        ns = external_vector_store.get_vector_namespace(
-            "document", doc.workspace_name, doc.observer, doc.observed
+        prefix = prefixes[doc.tenant_id]
+        if prefix is None:
+            if (doc.tenant_id, doc.id) not in already_bumped:
+                unresolved.append(doc)
+            continue
+        ns = await external_vector_store.get_vector_namespace(
+            "document",
+            doc.workspace_name,
+            doc.observer,
+            doc.observed,
+            prefix=prefix,
         )
         by_namespace.setdefault(ns, []).append(doc)
+
+    if unresolved:
+        await _bump_document_sync_attempts(db, unresolved)
+        failed_count += len(unresolved)
 
     for namespace, docs in by_namespace.items():
         docs_to_sync: list[models.Document] = []
@@ -228,7 +504,9 @@ async def _sync_documents(
             # Case 1: use existing embedding, Cases 2&3: use freshly embedded
             existing = cast(list[float] | None, doc.embedding)
             embedding = (
-                existing if existing is not None else freshly_embedded.get(doc.id)
+                existing
+                if existing is not None
+                else freshly_embedded.get((doc.tenant_id, doc.id))
             )
             if embedding is None:
                 continue
@@ -255,12 +533,24 @@ async def _sync_documents(
             await external_vector_store.upsert_many(namespace, vector_records)
             await db.execute(
                 update(models.Document)
-                .where(models.Document.id.in_([d.id for d in docs_to_sync]))
+                .where(
+                    tuple_(models.Document.tenant_id, models.Document.id).in_(
+                        [(d.tenant_id, d.id) for d in docs_to_sync]
+                    )
+                )
                 .values(sync_state="synced", last_sync_at=func.now(), sync_attempts=0)
             )
             synced_count += len(docs_to_sync)
+        except VectorStoreError:
+            logger.warning(
+                "Vector store unavailable while syncing namespace %s", namespace
+            )
+            await _bump_document_sync_attempts(db, docs_to_sync)
+            failed_count += len(docs_to_sync)
         except Exception:
-            logger.exception("Failed to sync documents to namespace %s", namespace)
+            logger.exception(
+                "Unexpected error syncing documents to namespace %s", namespace
+            )
             await _bump_document_sync_attempts(db, docs_to_sync)
             failed_count += len(docs_to_sync)
 
@@ -270,15 +560,19 @@ async def _sync_documents(
 async def _sync_message_embeddings(
     db: AsyncSession,
     embeddings: list[models.MessageEmbedding],
-    external_vector_store: VectorStore,
+    external_vector_store: VectorStore | None,
 ) -> tuple[int, int]:
     """
-    Sync a batch of pending message embeddings to the external vector store.
+    Sync a batch of pending message embeddings.
 
-    Handles three cases for each embedding:
+    When `external_vector_store` is provided, handles three cases per embedding:
     1. Embedding exists in postgres → use it for external upsert
     2. Embedding missing + need postgres storage → re-embed, write to both stores
     3. Embedding missing + external-only mode → re-embed, write to external only
+
+    When `external_vector_store` is None (pgvector-only mode), re-embeds any
+    pending row missing a vector, writes the vector to postgres, and marks
+    sync_state='synced'. No external upsert is performed.
 
     Returns (synced_count, failed_count).
     """
@@ -293,40 +587,89 @@ async def _sync_message_embeddings(
         settings.VECTOR_STORE.TYPE == "pgvector" or not settings.VECTOR_STORE.MIGRATED
     )
 
-    # Step 1: Re-embed message embeddings missing vectors in postgres (cases 2 & 3)
+    prefixes = (
+        await _resolve_prefixes(db, (emb.tenant_id for emb in embeddings), "embeddings")
+        if external_vector_store is not None
+        else {}
+    )
+
+    # Step 1: Re-embed message embeddings missing vectors in postgres (cases 2 & 3).
+    # External-only, skip rows whose tenant has no namespace (step 3 defers them).
     embs_needing_embed: list[models.MessageEmbedding] = [
-        emb for emb in embeddings if emb.embedding is None
+        emb
+        for emb in embeddings
+        if emb.embedding is None
+        and (store_in_postgres or prefixes.get(emb.tenant_id) is not None)
     ]
-    freshly_embedded: dict[int, list[float]] = {}
+    # ai: keyed by (tenant_id, id) for the same reason as the document path
+    freshly_embedded: dict[tuple[str, int], list[float]] = {}
 
-    if embs_needing_embed:
+    for tenant_id, group in _tenant_groups(embs_needing_embed):
         try:
-            contents = [emb.content for emb in embs_needing_embed]
-            new_embeddings = await embedding_client.simple_batch_embed(contents)
+            contents = [emb.content for emb in group]
+            # MESSAGE_CREATE (not VECTOR_SYNC): these rows come from create_messages
+            # as pending chunks; document re-embeds stay on VECTOR_SYNC below.
+            workspaces = {emb.workspace_name for emb in group}
+            with (
+                _bound_tenant(tenant_id),
+                embedding_call_purpose(
+                    EmbeddingCallPurpose.MESSAGE_CREATE.value,
+                    workspace_name=workspaces.pop() if len(workspaces) == 1 else None,
+                    parent_category="reconciliation",
+                ),
+            ):
+                new_embeddings = await embedding_client.simple_batch_embed(contents)
 
-            if len(new_embeddings) != len(embs_needing_embed):
+            if len(new_embeddings) != len(group):
                 logger.warning(
                     "Re-embedded %s/%s message embeddings; remaining will be retried",
                     len(new_embeddings),
-                    len(embs_needing_embed),
+                    len(group),
                 )
 
-            for emb, new_emb in zip(embs_needing_embed, new_embeddings, strict=False):
-                freshly_embedded[emb.id] = new_emb
+            for emb, new_emb in zip(group, new_embeddings, strict=False):
+                freshly_embedded[(emb.tenant_id, emb.id)] = new_emb
                 if store_in_postgres:
                     emb.embedding = new_emb
         except Exception:
-            logger.exception(
-                "Failed to re-embed %s message embeddings", len(embs_needing_embed)
-            )
+            logger.exception("Failed to re-embed %s message embeddings", len(group))
 
     # Mark embeddings that failed to get a vector
     failed_to_embed: list[models.MessageEmbedding] = [
-        emb for emb in embs_needing_embed if emb.id not in freshly_embedded
+        emb
+        for emb in embs_needing_embed
+        if (emb.tenant_id, emb.id) not in freshly_embedded
     ]
     if failed_to_embed:
         await _bump_message_embedding_sync_attempts(db, failed_to_embed)
         failed_count += len(failed_to_embed)
+
+    # pgvector-only mode: no external store to upsert to. Any row that now
+    # has an embedding (either pre-existing or freshly embedded) is fully
+    # synced. Write embeddings via per-row UPDATE so the vector is persisted
+    # alongside sync_state in a single statement (session has autoflush=False,
+    # so the ORM mutation above isn't enough on its own).
+    if external_vector_store is None:
+        embs_done: list[models.MessageEmbedding] = []
+        for emb in embeddings:
+            new_emb = freshly_embedded.get((emb.tenant_id, emb.id))
+            existing = emb.embedding
+            if new_emb is None and existing is None:
+                continue
+            await db.execute(
+                update(models.MessageEmbedding)
+                .where(models.MessageEmbedding.tenant_id == emb.tenant_id)
+                .where(models.MessageEmbedding.id == emb.id)
+                .values(
+                    sync_state="synced",
+                    last_sync_at=func.now(),
+                    sync_attempts=0,
+                    **({"embedding": new_emb} if new_emb is not None else {}),
+                )
+            )
+            embs_done.append(emb)
+        synced_count += len(embs_done)
+        return synced_count, failed_count
 
     # Step 2: Compute chunk positions for vector IDs
     # Messages can be split into multiple chunks; we need {message_id}_{chunk_position}
@@ -339,28 +682,30 @@ async def _sync_message_embeddings(
     # 1. Persisting chunk_position in the MessageEmbedding table
     # 2. Removing MessageEmbedding table entirely if it becomes unnecessary
     # See: https://github.com/plastic-labs/honcho/issues/XXX
-    message_ids = list({emb.message_id for emb in embeddings})
-    sibling_stmt = (
-        select(models.MessageEmbedding.id, models.MessageEmbedding.message_id)
-        .where(models.MessageEmbedding.message_id.in_(message_ids))
-        .order_by(models.MessageEmbedding.message_id, models.MessageEmbedding.id)
-    )
-    sibling_rows = (await db.execute(sibling_stmt)).all()
+    message_keys = sorted({(emb.tenant_id, emb.message_id) for emb in embeddings})
+    chunk_position = await compute_chunk_positions(db, message_keys)
 
-    embs_by_message: dict[str, list[int]] = {}
-    for emb_id, msg_id in sibling_rows:
-        embs_by_message.setdefault(msg_id, []).append(emb_id)
-
-    chunk_position: dict[int, int] = {}
-    for emb_ids in embs_by_message.values():
-        for pos, emb_id in enumerate(emb_ids):
-            chunk_position[emb_id] = pos
-
-    # Step 3: Build vector records and upsert to external store (all cases)
+    # Step 3: Build vector records and upsert to external store (all cases).
+    # A row that already failed to embed was bumped above; don't bump it twice.
+    already_bumped = {(emb.tenant_id, emb.id) for emb in failed_to_embed}
     by_namespace: dict[str, list[models.MessageEmbedding]] = {}
+    unresolved: list[models.MessageEmbedding] = []
     for emb in embeddings:
-        ns = external_vector_store.get_vector_namespace("message", emb.workspace_name)
+        prefix = prefixes[emb.tenant_id]
+        if prefix is None:
+            if (emb.tenant_id, emb.id) not in already_bumped:
+                unresolved.append(emb)
+            continue
+        ns = await external_vector_store.get_vector_namespace(
+            "message",
+            emb.workspace_name,
+            prefix=prefix,
+        )
         by_namespace.setdefault(ns, []).append(emb)
+
+    if unresolved:
+        await _bump_message_embedding_sync_attempts(db, unresolved)
+        failed_count += len(unresolved)
 
     for namespace, embs in by_namespace.items():
         embs_to_sync: list[models.MessageEmbedding] = []
@@ -370,20 +715,20 @@ async def _sync_message_embeddings(
             # Case 1: use existing embedding, Cases 2&3: use freshly embedded
             existing = emb.embedding
             embedding = (
-                existing if existing is not None else freshly_embedded.get(emb.id)
+                existing
+                if existing is not None
+                else freshly_embedded.get((emb.tenant_id, emb.id))
             )
             if embedding is None:
                 continue
 
             vector_records.append(
-                VectorRecord(
-                    id=f"{emb.message_id}_{chunk_position[emb.id]}",
-                    embedding=[float(x) for x in embedding],
-                    metadata={
-                        "message_id": emb.message_id,
-                        "session_name": emb.session_name,
-                        "peer_name": emb.peer_name,
-                    },
+                build_message_vector_record(
+                    message_id=emb.message_id,
+                    chunk_position=chunk_position[(emb.tenant_id, emb.id)],
+                    session_name=emb.session_name,
+                    peer_name=emb.peer_name,
+                    embedding=embedding,
                 )
             )
             embs_to_sync.append(emb)
@@ -393,15 +738,36 @@ async def _sync_message_embeddings(
 
         try:
             await external_vector_store.upsert_many(namespace, vector_records)
-            await db.execute(
-                update(models.MessageEmbedding)
-                .where(models.MessageEmbedding.id.in_([e.id for e in embs_to_sync]))
-                .values(sync_state="synced", last_sync_at=func.now(), sync_attempts=0)
-            )
+            # Per-row UPDATEs so freshly-embedded rows persist the vector
+            # alongside sync_state. Session has autoflush=False so the ORM
+            # mutation above isn't sufficient on its own.
+            for emb in embs_to_sync:
+                new_emb = freshly_embedded.get((emb.tenant_id, emb.id))
+                values: dict[str, Any] = {
+                    "sync_state": "synced",
+                    "last_sync_at": func.now(),
+                    "sync_attempts": 0,
+                }
+                if new_emb is not None and store_in_postgres:
+                    values["embedding"] = new_emb
+                await db.execute(
+                    update(models.MessageEmbedding)
+                    .where(models.MessageEmbedding.tenant_id == emb.tenant_id)
+                    .where(models.MessageEmbedding.id == emb.id)
+                    .values(**values)
+                )
             synced_count += len(embs_to_sync)
+        except VectorStoreError:
+            logger.warning(
+                "Vector store unavailable while syncing message embeddings to namespace %s",
+                namespace,
+            )
+            await _bump_message_embedding_sync_attempts(db, embs_to_sync)
+            failed_count += len(embs_to_sync)
         except Exception:
             logger.exception(
-                "Failed to sync message embeddings to namespace %s", namespace
+                "Unexpected error syncing message embeddings to namespace %s",
+                namespace,
             )
             await _bump_message_embedding_sync_attempts(db, embs_to_sync)
             failed_count += len(embs_to_sync)
@@ -418,28 +784,32 @@ async def _cleanup_soft_deleted_documents_pgvector(
     Cleanup soft-deleted documents
     """
 
-    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+    cutoff = datetime.datetime.now(datetime.UTC) - datetime.timedelta(
         minutes=older_than_minutes
     )
 
     # Find soft-deleted documents ready for cleanup
     stmt = (
-        select(models.Document.id)
+        select(models.Document.tenant_id, models.Document.id)
         .where(models.Document.deleted_at.is_not(None))
         .where(models.Document.deleted_at < cutoff)
         .limit(batch_size)
         .with_for_update(skip_locked=True)
     )
     result = await db.execute(stmt)
-    doc_ids = [row[0] for row in result.all()]
+    doc_keys = [tuple(row) for row in result.all()]
 
-    if not doc_ids:
+    if not doc_keys:
         return 0
 
     # Hard delete directly (no vector store cleanup needed in pgvector mode)
-    await db.execute(delete(models.Document).where(models.Document.id.in_(doc_ids)))
-    logger.debug(f"Cleaned up {len(doc_ids)} soft-deleted documents (pgvector mode)")
-    return len(doc_ids)
+    await db.execute(
+        delete(models.Document).where(
+            tuple_(models.Document.tenant_id, models.Document.id).in_(doc_keys)
+        )
+    )
+    logger.debug(f"Cleaned up {len(doc_keys)} soft-deleted documents (pgvector mode)")
+    return len(doc_keys)
 
 
 async def _reconcile_documents_batch(
@@ -451,20 +821,23 @@ async def _reconcile_documents_batch(
 
     Returns True if work was done, False otherwise.
     """
-    async with tracked_db("reconciliation_docs") as db:
+    async with service_db("reconciliation_docs") as db:
         docs = await _get_documents_needing_sync(db)
         if not docs:
             return False
 
-        synced, failed = await _sync_documents(db, docs, external_vector_store)
-        metrics.documents_synced += synced
-        metrics.documents_failed += failed
-        await db.commit()
+        with sentry_sdk.start_transaction(
+            name="reconcile_documents_batch", op="reconciler"
+        ):
+            synced, failed = await _sync_documents(db, docs, external_vector_store)
+            metrics.documents_synced += synced
+            metrics.documents_failed += failed
+            await db.commit()
         return True
 
 
 async def _reconcile_message_embeddings_batch(
-    external_vector_store: VectorStore,
+    external_vector_store: VectorStore | None,
     metrics: ReconciliationMetrics,
 ) -> bool:
     """
@@ -472,27 +845,20 @@ async def _reconcile_message_embeddings_batch(
 
     Returns True if work was done, False otherwise.
     """
-    async with tracked_db("reconciliation_embs") as db:
+    async with service_db("reconciliation_embs") as db:
         embs = await _get_message_embeddings_needing_sync(db)
         if not embs:
             return False
 
-        try:
+        with sentry_sdk.start_transaction(
+            name="reconcile_message_embeddings_batch", op="reconciler"
+        ):
             synced, failed = await _sync_message_embeddings(
                 db, embs, external_vector_store
             )
-        except Exception:
-            logger.exception(
-                "Message embedding reconciliation failed for %s embeddings",
-                len(embs),
-            )
-            await _bump_message_embedding_sync_attempts(db, embs)
-            synced = 0
-            failed = len(embs)
-
-        metrics.message_embeddings_synced += synced
-        metrics.message_embeddings_failed += failed
-        await db.commit()
+            metrics.message_embeddings_synced += synced
+            metrics.message_embeddings_failed += failed
+            await db.commit()
         return True
 
 
@@ -507,7 +873,7 @@ async def _cleanup_documents_batch(
     """
     from src.crud.document import cleanup_soft_deleted_documents
 
-    async with tracked_db("reconciliation_cleanup") as db:
+    async with service_db("reconciliation_cleanup") as db:
         cleaned = await cleanup_soft_deleted_documents(
             db,
             external_vector_store,
@@ -529,7 +895,7 @@ async def _cleanup_pgvector_batch(
 
     Returns True if work was done, False otherwise.
     """
-    async with tracked_db("reconciliation_pgvector_cleanup") as db:
+    async with service_db("reconciliation_pgvector_cleanup") as db:
         cleaned = await _cleanup_soft_deleted_documents_pgvector(
             db, batch_size=RECONCILIATION_BATCH_SIZE
         )
@@ -556,13 +922,20 @@ async def run_vector_reconciliation_cycle() -> ReconciliationMetrics:
     external_vector_store = get_external_vector_store()
     deadline = time.monotonic() + RECONCILIATION_TIME_BUDGET_SECONDS
 
-    # If no external vector store (pgvector mode), only clean up soft-deleted documents
+    # pgvector-only mode: still need to embed pending MessageEmbedding rows
+    # (create_messages defers embedding to the reconciler), then clean up.
     if external_vector_store is None:
         while time.monotonic() < deadline:
-            did_work = await _cleanup_pgvector_batch(metrics)
-            if not did_work:
+            embs_work = await _reconcile_message_embeddings_batch(None, metrics)
+
+            if time.monotonic() >= deadline:
                 break
-        logger.info("Vector reconciliation cycle completed (pgvector mode)")
+
+            cleanup_work = await _cleanup_pgvector_batch(metrics)
+
+            if not (embs_work or cleanup_work):
+                break
+        logger.debug("Vector reconciliation cycle completed (pgvector mode)")
         return metrics
 
     # External vector store mode - reconcile documents, embeddings, and cleanup
@@ -589,5 +962,5 @@ async def run_vector_reconciliation_cycle() -> ReconciliationMetrics:
             logger.debug("No work done, breaking reconciliation loop")
             break
 
-    logger.info("Vector reconciliation cycle completed")
+    logger.debug("Vector reconciliation cycle completed")
     return metrics

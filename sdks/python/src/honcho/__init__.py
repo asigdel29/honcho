@@ -37,11 +37,49 @@ Usage:
         print(p.id)
 """
 
-from .aio import ConclusionScopeAio, HonchoAio, PeerAio, SessionAio
-from .api_types import MessageCreateParams
-from .base import PeerBase, SessionBase
+from .aio import (
+    ConclusionsViewAio,
+    HonchoAio,
+    PeerAio,
+    ScopeAio,
+    SessionAio,
+    WorkspaceConclusionsAio,
+)
+from .api_types import (
+    DreamConclusionRef,
+    DreamCreatedConclusion,
+    DreamPeerCardChange,
+    DreamRemovedConclusion,
+    DreamRunDetailResponse,
+    DreamRunResponse,
+    Evidence,
+    EvidenceMessageRef,
+    EvidenceObservation,
+    EvidenceToolCall,
+    IngestContainer,
+    IngestAccount,
+    IngestDeriveResponse,
+    IngestLinkResponse,
+    IngestParticipant,
+    IngestPerson,
+    IngestRecord,
+    IngestRecordCounts,
+    IngestRecordResult,
+    IngestResetResponse,
+    IngestResponse,
+    IngestSession,
+    IngestStatusResponse,
+    IngestUnlinkResponse,
+    MessageCreateParams,
+    ScopeBackfillJob,
+    ScopeResponse,
+    ScopeStatusResponse,
+)
+from .base import PeerBase, ScopeBase, SessionBase
+from .bot_records import BotRecords, filter_bot_records
 from .client import Honcho
-from .conclusions import Conclusion, ConclusionScope
+from .conclusions import Conclusion, ConclusionsView, WorkspaceConclusions
+from .http.client import __version__ as __version__
 from .http.exceptions import (
     APIError,
     AuthenticationError,
@@ -59,14 +97,22 @@ from .http.exceptions import (
 from .message import Message
 from .pagination import AsyncPage, SyncPage
 from .peer import Peer
+from .scope import Scope
 from .session import Session
 from .session_context import SessionContext, SessionSummaries, Summary
 from .types import (
     AsyncDialecticStreamResponse,
+    ChatResponse,
     DialecticStreamResponse,
 )
 
-__version__ = "2.0.1"
+# Deprecated aliases. "Scope" now means a named set of sessions (see `Scope`),
+# which these are not — they are views over one observer/observed pair. Kept for
+# one more minor version.
+ConclusionScope = ConclusionsView
+ConclusionScopeAio = ConclusionsViewAio
+
+
 __author__ = "Plastic Labs"
 __email__ = "hello@plasticlabs.ai"
 
@@ -75,29 +121,67 @@ __all__ = [
     "Honcho",
     # Domain classes
     "Conclusion",
-    "ConclusionScope",
+    "ConclusionsView",
+    "WorkspaceConclusions",
+    "IngestContainer",
+    "IngestParticipant",
+    "IngestRecord",
+    "BotRecords",
+    "filter_bot_records",
     "Message",
     "MessageCreateParams",
     "Peer",
+    "Scope",
     "Session",
     # Aio views (for type hints)
-    "ConclusionScopeAio",
+    "ConclusionsViewAio",
+    "WorkspaceConclusionsAio",
     "HonchoAio",
     "PeerAio",
+    "ScopeAio",
     "SessionAio",
     # Base classes
     "PeerBase",
+    "ScopeBase",
     "SessionBase",
     # Response types
+    "DreamConclusionRef",
+    "DreamCreatedConclusion",
+    "DreamPeerCardChange",
+    "DreamRemovedConclusion",
+    "DreamRunDetailResponse",
+    "DreamRunResponse",
+    "IngestAccount",
+    "IngestDeriveResponse",
+    "IngestLinkResponse",
+    "IngestPerson",
+    "IngestRecordCounts",
+    "IngestRecordResult",
+    "IngestResetResponse",
+    "IngestResponse",
+    "IngestSession",
+    "IngestStatusResponse",
+    "IngestUnlinkResponse",
+    "ScopeBackfillJob",
+    "ScopeResponse",
+    "ScopeStatusResponse",
     "SessionContext",
     "SessionSummaries",
     "Summary",
+    # Deprecated aliases
+    "ConclusionScope",
+    "ConclusionScopeAio",
     # Pagination
     "AsyncPage",
     "SyncPage",
     # Streaming
     "AsyncDialecticStreamResponse",
+    "ChatResponse",
     "DialecticStreamResponse",
+    "Evidence",
+    "EvidenceMessageRef",
+    "EvidenceObservation",
+    "EvidenceToolCall",
     # Exceptions
     "APIError",
     "AuthenticationError",

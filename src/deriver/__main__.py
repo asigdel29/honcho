@@ -1,12 +1,29 @@
 import asyncio
 import logging
 import os
+import sys
 
 import uvloop
 from prometheus_client import start_http_server
 
 from src.config import settings
-from src.telemetry import initialize_telemetry_async, shutdown_telemetry
+from src.db import (
+    engine,
+    register_db_connection_instrumentation,
+    register_db_query_instrumentation,
+    service_engine,
+)
+from src.startup import (
+    validate_embedding_schema,
+    validate_queue_item_batches,
+    validate_tenant_isolation,
+)
+from src.telemetry import (
+    initialize_telemetry_async,
+    prometheus_metrics,
+    register_db_pool_collector,
+    shutdown_telemetry,
+)
 
 from .queue_manager import main
 
@@ -16,6 +33,16 @@ logger = logging.getLogger(__name__)
 def start_metrics_server() -> None:
     """Start the Prometheus metrics HTTP server on port 9090."""
     start_http_server(9090)
+    # Expose DB connection-pool stats for this deriver instance.
+    register_db_pool_collector("deriver")
+    register_db_query_instrumentation("deriver")
+    register_db_connection_instrumentation("deriver")
+
+    # region ai
+    # Zero-init bounded-label counters so a missing series signals a broken scrape,
+    # not "no events" — see initialize_bounded_metrics. No-op if metrics off.
+    # endregion
+    prometheus_metrics.initialize_bounded_metrics(instance_type="deriver")
     logger.info("Prometheus metrics server started on port 9090")
 
 
@@ -50,14 +77,23 @@ def setup_logging():
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("openai._base_client").setLevel(logging.WARNING)
-    logging.getLogger("groq._base_client").setLevel(logging.WARNING)
 
 
 async def run_deriver():
     """Run the deriver with proper telemetry lifecycle management."""
     # Initialize async telemetry (CloudEvents emitter)
     await initialize_telemetry_async()
+
     try:
+        # Run the three startup validators before claiming any work — the same
+        # gates the API runs in its lifespan. Inside the try block so the
+        # telemetry buffer is still flushed if validation raises.
+        # ai: the service engine — its namespace sample reads every tenant's workspaces, which RLS hides from the request role with no tenant bound
+        await validate_embedding_schema(service_engine)
+        await validate_tenant_isolation(
+            engine, instance_type="deriver", service_engine=service_engine
+        )
+        await validate_queue_item_batches(engine)
         await main()
     finally:
         # Shutdown telemetry (flush CloudEvents buffer)
@@ -81,5 +117,7 @@ if __name__ == "__main__":
         logger.info("Shutdown initiated via KeyboardInterrupt")
     except Exception as e:
         logger.exception("Error in main process: %s", e)
+        # ai: a refused boot must be a failed boot — exit 0 would hide it from the orchestrator
+        sys.exit(1)
     finally:
         logger.info("Deriver process exiting")

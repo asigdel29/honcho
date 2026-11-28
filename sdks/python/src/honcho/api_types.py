@@ -6,9 +6,14 @@ These types mirror the server's Pydantic schemas for API responses and requests.
 from __future__ import annotations
 
 import datetime
-from typing import Any, Literal
+import re
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
+
+# Reasoning level of a conclusion. "explicit" conclusions are extracted directly
+# from messages; the others are derived during dreaming.
+ConclusionLevel = Literal["explicit", "deductive", "inductive", "contradiction"]
 
 # ==============================================================================
 # Configuration Types
@@ -18,6 +23,8 @@ from pydantic import BaseModel, ConfigDict, Field
 class ReasoningConfiguration(BaseModel):
     """Configuration for reasoning functionality."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     enabled: bool | None = None
     custom_instructions: str | None = None
 
@@ -25,33 +32,52 @@ class ReasoningConfiguration(BaseModel):
 class PeerCardConfiguration(BaseModel):
     """Configuration for peer card functionality."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     use: bool | None = None
     create: bool | None = None
+    custom_instructions: str | None = None
 
 
 class SummaryConfiguration(BaseModel):
     """Configuration for summary functionality."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     enabled: bool | None = None
     messages_per_short_summary: int | None = None
     messages_per_long_summary: int | None = None
+    custom_instructions: str | None = None
 
 
 class DreamConfiguration(BaseModel):
     """Configuration for dream functionality."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     enabled: bool | None = None
+    custom_instructions: str | None = None
+
+
+class DialecticConfiguration(BaseModel):
+    """Configuration for the dialectic chat endpoints."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    custom_instructions: str | None = None
 
 
 class WorkspaceConfiguration(BaseModel):
     """Workspace-level configuration options."""
 
-    model_config = ConfigDict(extra="allow")  # pyright: ignore[reportUnannotatedClassAttribute]
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
+    custom_instructions: str | None = None
     reasoning: ReasoningConfiguration | None = None
     peer_card: PeerCardConfiguration | None = None
     summary: SummaryConfiguration | None = None
     dream: DreamConfiguration | None = None
+    dialectic: DialecticConfiguration | None = None
 
 
 class SessionConfiguration(WorkspaceConfiguration):
@@ -60,8 +86,22 @@ class SessionConfiguration(WorkspaceConfiguration):
     pass
 
 
+class WorkspaceConfigurationResponse(WorkspaceConfiguration):
+    """Workspace configuration for response parsing — tolerates unknown fields from newer servers."""
+
+    model_config = ConfigDict(extra="ignore")  # pyright: ignore[reportUnannotatedClassAttribute]
+
+
+class SessionConfigurationResponse(SessionConfiguration):
+    """Session configuration for response parsing — tolerates unknown fields from newer servers."""
+
+    model_config = ConfigDict(extra="ignore")  # pyright: ignore[reportUnannotatedClassAttribute]
+
+
 class MessageConfiguration(BaseModel):
     """Message-level configuration options."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     reasoning: ReasoningConfiguration | None = None
 
@@ -74,12 +114,16 @@ class MessageConfiguration(BaseModel):
 class PeerConfig(BaseModel):
     """Configuration for peer-level settings."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     observe_me: bool | None = None
     """Whether Honcho will use reasoning to form a representation of this peer."""
 
 
 class SessionPeerConfig(BaseModel):
     """Configuration for a peer within a session."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     observe_others: bool | None = Field(
         None,
@@ -88,6 +132,10 @@ class SessionPeerConfig(BaseModel):
     observe_me: bool | None = Field(
         None,
         description="Whether other peers in this session should try to form a session-level theory-of-mind representation of this peer",
+    )
+    joined_at: datetime.datetime | None = Field(
+        default=None,
+        description="When this peer joined the session; defaults to now for a new membership. Write-only: it is sent when adding or setting session peers and when setting a peer's configuration, and is never returned. Set it when importing historical messages, since peer-perspective search only returns messages created at or after the peer's join time. A datetime without a timezone is read as UTC. A time more than five minutes in the future is rejected. Requires a Honcho release after v3.6.1",
     )
 
 
@@ -102,17 +150,23 @@ class WorkspaceResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)  # pyright: ignore[reportUnannotatedClassAttribute]
 
     id: str
+    uid: str | None = None
+    """Immutable server-assigned identifier. ``None`` on servers that predate it."""
     metadata: dict[str, Any] = Field(default_factory=dict)
-    configuration: WorkspaceConfiguration = Field(
-        default_factory=WorkspaceConfiguration
+    configuration: WorkspaceConfigurationResponse = Field(
+        default_factory=WorkspaceConfigurationResponse
     )
     created_at: datetime.datetime
+    auto: bool = False
+    """Whether this is an auto workspace, which the ingest API writes to."""
 
 
 class WorkspaceCreateParams(BaseModel):
     """Parameters for creating a workspace."""
 
-    id: str = Field(min_length=1, max_length=100)
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    id: str = Field(min_length=1, max_length=512)
     metadata: dict[str, Any] = Field(default_factory=dict)
     configuration: WorkspaceConfiguration = Field(
         default_factory=WorkspaceConfiguration
@@ -122,12 +176,16 @@ class WorkspaceCreateParams(BaseModel):
 class WorkspaceUpdateParams(BaseModel):
     """Parameters for updating a workspace."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     metadata: dict[str, Any] | None = None
     configuration: WorkspaceConfiguration | None = None
 
 
 class WorkspaceListParams(BaseModel):
     """Parameters for listing workspaces."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     filters: dict[str, Any] | None = None
 
@@ -143,6 +201,8 @@ class PeerResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)  # pyright: ignore[reportUnannotatedClassAttribute]
 
     id: str
+    uid: str | None = None
+    """Immutable server-assigned identifier. ``None`` on servers that predate it."""
     workspace_id: str
     created_at: datetime.datetime
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -152,13 +212,17 @@ class PeerResponse(BaseModel):
 class PeerCreateParams(BaseModel):
     """Parameters for creating a peer."""
 
-    id: str = Field(min_length=1, max_length=100)
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    id: str = Field(min_length=1, max_length=512)
     metadata: dict[str, Any] | None = None
     configuration: PeerConfig | None = None
 
 
 class PeerUpdateParams(BaseModel):
     """Parameters for updating a peer."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     metadata: dict[str, Any] | None = None
     configuration: PeerConfig | None = None
@@ -167,11 +231,15 @@ class PeerUpdateParams(BaseModel):
 class PeerListParams(BaseModel):
     """Parameters for listing peers."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     filters: dict[str, Any] | None = None
 
 
 class PeerRepresentationParams(BaseModel):
     """Parameters for getting peer representation."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     session_id: str | None = None
     target: str | None = None
@@ -214,24 +282,35 @@ class SessionResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)  # pyright: ignore[reportUnannotatedClassAttribute]
 
     id: str
+    uid: str | None = None
+    """Immutable server-assigned identifier. ``None`` on servers that predate it."""
     is_active: bool
     workspace_id: str
     metadata: dict[str, Any] = Field(default_factory=dict)
-    configuration: SessionConfiguration = Field(default_factory=SessionConfiguration)
+    configuration: SessionConfigurationResponse = Field(
+        default_factory=SessionConfigurationResponse
+    )
     created_at: datetime.datetime
+    scopes: list[str] | None = None
+    """Active scope names. Only returned by the session list with ``include_scopes``."""
 
 
 class SessionCreateParams(BaseModel):
     """Parameters for creating a session."""
 
-    id: str = Field(min_length=1, max_length=100)
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    id: str = Field(min_length=1, max_length=512)
     metadata: dict[str, Any] | None = None
     peers: dict[str, SessionPeerConfig] | None = None
     configuration: SessionConfiguration | None = None
+    scopes: list[str] | None = None
 
 
 class SessionUpdateParams(BaseModel):
     """Parameters for updating a session."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     metadata: dict[str, Any] | None = None
     configuration: SessionConfiguration | None = None
@@ -240,7 +319,49 @@ class SessionUpdateParams(BaseModel):
 class SessionListParams(BaseModel):
     """Parameters for listing sessions."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     filters: dict[str, Any] | None = None
+
+
+# ==============================================================================
+# Scope Types
+# ==============================================================================
+
+
+class ScopeResponse(BaseModel):
+    """Scope API response."""
+
+    model_config = ConfigDict(populate_by_name=True)  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    id: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime.datetime
+    session_count: int | None = None
+    """Active member sessions. Only returned by the scope list with ``include_session_count``."""
+
+
+class ScopeBackfillJob(BaseModel):
+    """Backfill job state for one session in a scope.
+
+    ``docs_copied`` is present only once the backfill for that session completes.
+    """
+
+    model_config = ConfigDict(extra="ignore")  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    state: Literal["pending", "completed", "failed"]
+    updated_at: datetime.datetime
+    docs_copied: int | None = None
+
+
+class ScopeStatusResponse(BaseModel):
+    """Scope backfill/reconciliation status API response.
+
+    ``backfill_status`` is keyed by session ID and only contains sessions that
+    have had a backfill enqueued.
+    """
+
+    backfill_status: dict[str, ScopeBackfillJob] = Field(default_factory=dict)
 
 
 # ==============================================================================
@@ -308,6 +429,8 @@ class MessageResponse(BaseModel):
 class MessageCreateParams(BaseModel):
     """Parameters for creating a message."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     content: str
     peer_id: str
     metadata: dict[str, Any] | None = None
@@ -318,11 +441,15 @@ class MessageCreateParams(BaseModel):
 class MessageBatchCreateParams(BaseModel):
     """Parameters for batch message creation."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     messages: list[MessageCreateParams] = Field(min_length=1, max_length=100)
 
 
 class MessageUpdateParams(BaseModel):
     """Parameters for updating a message."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     metadata: dict[str, Any] | None = None
 
@@ -330,11 +457,15 @@ class MessageUpdateParams(BaseModel):
 class MessageListParams(BaseModel):
     """Parameters for listing messages."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     filters: dict[str, Any] | None = None
 
 
 class MessageSearchParams(BaseModel):
     """Parameters for searching messages."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     query: str
     filters: dict[str, Any] | None = None
@@ -356,11 +487,17 @@ class ConclusionResponse(BaseModel):
     observer_id: str
     observed_id: str
     session_id: str | None = None
+    level: ConclusionLevel = "explicit"
+    source_ids: list[str] | None = None
+    source_message_ids: list[str] | None = None
+    times_derived: int = 1
     created_at: datetime.datetime
 
 
 class ConclusionCreateParams(BaseModel):
     """Parameters for creating a conclusion."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     content: str = Field(min_length=1, max_length=65535)
     observer_id: str
@@ -371,17 +508,23 @@ class ConclusionCreateParams(BaseModel):
 class ConclusionBatchCreateParams(BaseModel):
     """Parameters for batch conclusion creation."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     conclusions: list[ConclusionCreateParams] = Field(min_length=1, max_length=100)
 
 
 class ConclusionListParams(BaseModel):
     """Parameters for listing conclusions."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     filters: dict[str, Any] | None = None
 
 
 class ConclusionQueryParams(BaseModel):
     """Parameters for querying conclusions."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     query: str
     top_k: int = Field(default=10, ge=1, le=100)
@@ -415,6 +558,331 @@ class QueueStatusResponse(BaseModel):
 
 
 # ==============================================================================
+# Ingest Types
+# ==============================================================================
+
+
+# The rules ingest applies to a record, so a record validated here is one the
+# server accepts (`honcho ingest import --check` relies on it). The differences
+# are deliberate: unknown fields are rejected here, where the server ignores
+# them, and two limits are server settings not known here: `content`'s length
+# (MAX_MESSAGE_SIZE) and the token budget for custom instructions.
+_NAME_PATTERN = r"^[a-zA-Z0-9_-]+$"
+# NUL and lone surrogates: the characters Postgres can't store in text.
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+
+
+def _storable(value: str) -> str:
+    if _UNSTORABLE.search(value):
+        raise ValueError("must not contain NUL or unpaired surrogate characters")
+    return value
+
+
+def _strip_nul(value: Any) -> Any:
+    """NUL characters dropped from a string, or from a dict's or list's strings."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {_strip_nul(k): _strip_nul(v) for k, v in value.items()}  # pyright: ignore[reportUnknownVariableType]
+    if isinstance(value, list):
+        return [_strip_nul(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    return value
+
+
+_METADATA_MAX_KEYS = 100
+_METADATA_MAX_DEPTH = 5
+
+
+def _metadata(value: Any) -> Any:
+    """The server's limits on metadata, then NUL dropped from its strings."""
+    if not isinstance(value, dict):
+        return value
+
+    def check(data: dict[Any, Any], depth: int) -> None:
+        if depth > _METADATA_MAX_DEPTH:
+            raise ValueError(
+                f"Metadata nesting exceeds maximum depth of {_METADATA_MAX_DEPTH}"
+            )
+        for item in data.values():
+            if isinstance(item, dict):
+                check(item, depth + 1)  # pyright: ignore[reportUnknownArgumentType]
+
+    if len(value) > _METADATA_MAX_KEYS:  # pyright: ignore[reportUnknownArgumentType]
+        raise ValueError(
+            f"Metadata exceeds maximum of {_METADATA_MAX_KEYS} top-level keys"
+        )
+    check(value, 1)  # pyright: ignore[reportUnknownArgumentType]
+    return _strip_nul(value)
+
+
+# An identifier is a lookup key: one the server can't store is refused, not
+# changed. A display name has NUL characters dropped, as the server does.
+_ExternalId = Annotated[
+    str, AfterValidator(_storable), Field(min_length=1, max_length=512)
+]
+_DisplayName = Annotated[
+    str, BeforeValidator(_strip_nul), Field(min_length=1, max_length=512)
+]
+
+
+class IngestParticipant(BaseModel):
+    """A person on a source record. ``id`` is what connects them across records."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    id: _ExternalId | None = None
+    """The person's ID in the source, if it has one."""
+    name: _DisplayName
+    """The person's display name."""
+    bot: bool = False
+    """The source marks this account as a bot. Its peer is created with
+    ``observe_me`` off, so nothing is derived about it."""
+
+
+class IngestContainer(BaseModel):
+    """Where a record lives in its source: a channel, a thread, a repository."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    id: _ExternalId
+    name: _DisplayName | None = None
+    parent_id: _ExternalId | None = None
+    """The parent container's ID, e.g. a thread's channel."""
+
+
+class IngestRecord(BaseModel):
+    """One source record to ingest: a chat message, a meeting note, an event.
+
+    Experimental: ingest may change or stop working without notice.
+    """
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    source: str = Field(min_length=1, max_length=64, pattern=_NAME_PATTERN)
+    """The source type, e.g. ``discord``."""
+    source_instance: str = Field(min_length=1, max_length=128, pattern=_NAME_PATTERN)
+    """The server, team or account inside the source."""
+    created_at: datetime.datetime
+    """The source's timestamp."""
+    content: Annotated[str, BeforeValidator(_strip_nul)]
+    source_id: _ExternalId | None = None
+    """The record's ID in that instance. Without it, the record is identified by
+    a hash of its content, so only identical content is deduplicated."""
+    revised_at: datetime.datetime | None = None
+    """When the source last changed this record."""
+    container: IngestContainer | None = None
+    """Where the record lives; omit for a standalone record."""
+    author: IngestParticipant | None = None
+    """Who wrote it; omit when there is no single author."""
+    participants: list[IngestParticipant] = Field(default_factory=list, max_length=100)
+    metadata: Annotated[dict[str, Any], BeforeValidator(_metadata)] | None = None
+    configuration: MessageConfiguration | None = None
+    session_id: (
+        Annotated[
+            str,
+            AfterValidator(_storable),
+            Field(min_length=1, max_length=512, pattern=_NAME_PATTERN),
+        ]
+        | None
+    ) = None
+    """An explicit session, used instead of mapping the container."""
+    peer_id: _ExternalId | None = None
+    """An explicit author peer, used instead of mapping the author."""
+
+
+class IngestRecordResult(BaseModel):
+    """What happened to one ingested record."""
+
+    index: int
+    """The record's position among the records passed to ``ingest``."""
+    outcome: str
+    """``created``, ``duplicate`` or ``rejected``."""
+    reason: str | None = None
+    """Why a record was rejected, e.g. ``content_conflict``."""
+    record_id: str | None = None
+    message_id: str | None = None
+    session_id: str | None = None
+    peer_id: str | None = None
+    derivation: str | None = None
+    """``pending``, ``queued`` or ``deferred``."""
+
+
+class IngestResponse(BaseModel):
+    """One result per ingested record, in the order the records were passed."""
+
+    records: list[IngestRecordResult]
+
+
+class IngestRecordCounts(BaseModel):
+    """The workspace's ingested records by derivation state."""
+
+    deferred: int
+    """Stored, waiting for ``ingest_derive()`` to release them."""
+    pending: int
+    """Released, about to be queued."""
+    queued: int
+    """Queued for derivation, or derived."""
+
+
+class IngestStatusResponse(BaseModel):
+    """What the workspace's imports produced, for review before deriving."""
+
+    records: IngestRecordCounts
+    deferred_tokens: int
+    """Tokens in the messages of deferred records."""
+    people: int
+    """Peers created for imported accounts."""
+    people_not_modeled: int
+    """Of those, peers with ``observe_me`` off: nothing is derived about them."""
+    sessions: int
+    """Sessions created for imported containers."""
+    sessions_not_modeled: int
+    """Of those, sessions whose reasoning is off."""
+    sessions_being_deleted: int = 0
+    """Sessions a reset is still deleting; 0 once it has finished."""
+
+
+class IngestAccount(BaseModel):
+    """One source account mapped to a peer."""
+
+    source: str
+    source_instance: str
+    id: str | None = None
+    """The account's ID in the source, when it has one."""
+    display_name: str | None = None
+
+
+class IngestPerson(BaseModel):
+    """A peer created for imported accounts."""
+
+    peer_id: str
+    display_name: str | None = None
+    """The first account's display name."""
+    accounts: list[IngestAccount]
+    messages: int
+    """Records its accounts wrote."""
+    modeled: bool
+    """False when ``observe_me`` is off: nothing is derived about it."""
+
+
+class IngestSession(BaseModel):
+    """A session created for an imported container."""
+
+    session_id: str
+    display_name: str | None = None
+    """The container's display name in the source."""
+    source: str
+    source_instance: str
+    messages: int
+    """Records in the session."""
+    modeled: bool
+    """False when reasoning is off for the session: only summaries are made."""
+
+
+class IngestLinkResponse(BaseModel):
+    """The kept person and every account that now maps to it."""
+
+    peer_id: str
+    merged: list[str]
+    """The people linked into it."""
+    accounts: list[IngestAccount]
+
+
+class IngestUnlinkResponse(BaseModel):
+    """The person a linked account maps to again, from the next import on."""
+
+    peer_id: str
+    account: IngestAccount
+
+
+class IngestResetResponse(BaseModel):
+    """The imported sessions whose deletion was started."""
+
+    sessions: list[str]
+
+
+class IngestDeriveResponse(BaseModel):
+    """How many deferred records were released for derivation."""
+
+    pending: int
+    """Records released for derivation."""
+    remaining: int
+    """Records in the workspace still deferred."""
+
+
+# ==============================================================================
+# Representation History Types
+# ==============================================================================
+
+
+class DreamRunResponse(BaseModel):
+    """One dream over a representation: the observer's model of the observed peer."""
+
+    id: str
+    """The dream's run ID."""
+    observer_id: str
+    observed_id: str
+    dream_type: str | None = None
+    trigger_reason: str | None = None
+    status: Literal["running", "completed", "failed", "interrupted"]
+    """``failed`` and ``interrupted`` runs can still have changes."""
+    created_count: int
+    removed_count: int
+    peer_card_updated: bool
+    started_at: datetime.datetime
+    finished_at: datetime.datetime | None = None
+    pruned_at: datetime.datetime | None = None
+    """When retention first deleted some of this run's changes. After that the run
+    keeps only the created conclusions that still exist; the counts are unchanged."""
+
+
+class DreamConclusionRef(BaseModel):
+    """A conclusion a dream referenced, resolved when the run is read."""
+
+    id: str
+    content: str | None = None
+    """None when ``status`` is ``unavailable``."""
+    level: str | None = None
+    status: Literal["current", "removed", "unavailable"]
+    removed_in_run: str | None = None
+    """The dream that removed it, when ``status`` is ``removed``."""
+
+
+class DreamCreatedConclusion(BaseModel):
+    """A conclusion a dream created, with the conclusions it was derived from."""
+
+    conclusion: DreamConclusionRef
+    sources: list[DreamConclusionRef] = Field(default_factory=list)
+    specialist: str | None = None
+
+
+class DreamRemovedConclusion(BaseModel):
+    """A conclusion a dream removed, as it read when it was removed."""
+
+    id: str
+    content: str
+    level: str | None = None
+    replaced_by: str | None = None
+    """Set when a conclusion from the same dream superseded this one."""
+    specialist: str | None = None
+
+
+class DreamPeerCardChange(BaseModel):
+    """The peer card before the dream's first update and after its last."""
+
+    before: list[str] | None = None
+    after: list[str]
+
+
+class DreamRunDetailResponse(DreamRunResponse):
+    """A dream run with every change it committed."""
+
+    created: list[DreamCreatedConclusion] = Field(default_factory=list)
+    removed: list[DreamRemovedConclusion] = Field(default_factory=list)
+    peer_card: DreamPeerCardChange | None = None
+
+
+# ==============================================================================
 # Dialectic (Chat) Types
 # ==============================================================================
 
@@ -425,17 +893,72 @@ ReasoningLevel = Literal["minimal", "low", "medium", "high", "max"]
 class DialecticParams(BaseModel):
     """Parameters for dialectic chat."""
 
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
+
     session_id: str | None = None
     target: str | None = None
     query: str = Field(min_length=1, max_length=10000)
     stream: bool = False
     reasoning_level: ReasoningLevel = "low"
+    response_format: dict[str, Any] | None = None
+    include_evidence: bool = False
+
+
+class EvidenceObservation(BaseModel):
+    """A conclusion the dialectic read while answering."""
+
+    id: str
+    level: ConclusionLevel
+    content: str
+    created_at: datetime.datetime
+    session_id: str | None = None
+    observer_id: str | None = None
+    """The peer who made the conclusion. None from servers before 3.2.1."""
+    observed_id: str | None = None
+    """The peer the conclusion is about. None from servers before 3.2.1."""
+    source_ids: list[str] = Field(default_factory=list)
+
+
+class EvidenceMessageRef(BaseModel):
+    """A message the dialectic read while answering.
+
+    Identity and provenance only -- no content. Fetch the message by `id` when
+    you need its text; evidence is for auditing what was read, not for reading
+    messages in bulk.
+    """
+
+    id: str
+    session_id: str
+    peer_id: str
+    created_at: datetime.datetime
+
+
+class EvidenceToolCall(BaseModel):
+    """A tool the dialectic invoked while answering."""
+
+    tool_name: str
+    tool_input: dict[str, Any] = Field(default_factory=dict)
+
+
+class Evidence(BaseModel):
+    """What the dialectic read and did while answering.
+
+    Collated from what the agent accessed rather than reported by the model, so
+    it over-reports: a listed conclusion was read, which is not proof the
+    answer leaned on it. `tool_calls` omits results and failed calls.
+    """
+
+    conclusions: list[EvidenceObservation] = Field(default_factory=list)
+    messages: list[EvidenceMessageRef] = Field(default_factory=list)
+    tool_calls: list[EvidenceToolCall] = Field(default_factory=list)
+    reasoning_trace_id: str | None = None
 
 
 class DialecticResponse(BaseModel):
     """Dialectic chat API response."""
 
     content: str | None
+    evidence: Evidence | None = None
 
 
 class DialecticStreamDelta(BaseModel):
@@ -449,6 +972,7 @@ class DialecticStreamChunk(BaseModel):
 
     delta: DialecticStreamDelta
     done: bool = False
+    evidence: Evidence | None = None
 
 
 # ==============================================================================
@@ -473,6 +997,8 @@ class PageResponse(BaseModel):
 
 class MessageUploadParams(BaseModel):
     """Parameters for file upload message creation."""
+
+    model_config = ConfigDict(extra="forbid")  # pyright: ignore[reportUnannotatedClassAttribute]
 
     peer_id: str
     metadata: dict[str, Any] | None = None

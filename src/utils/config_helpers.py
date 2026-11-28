@@ -1,7 +1,7 @@
 """Configuration resolution utilities for hierarchical settings."""
 
 import logging
-from typing import Any, cast
+from typing import Any
 
 from src import models
 from src.config import settings
@@ -9,6 +9,7 @@ from src.schemas import (
     MessageConfiguration,
     ResolvedConfiguration,
 )
+from src.utils.json_coerce import as_dict
 
 logger = logging.getLogger(__name__)
 
@@ -22,10 +23,51 @@ def deep_update(base: dict[str, Any], update: dict[str, Any]) -> None:
         if value is None:
             continue
 
-        if isinstance(value, dict) and key in base and isinstance(base[key], dict):
-            deep_update(cast(dict[str, Any], base[key]), cast(dict[str, Any], value))
+        nested = as_dict(value)
+        existing = as_dict(base.get(key))
+        if nested is not None and existing is not None:
+            deep_update(existing, nested)
         else:
             base[key] = value
+
+
+# Modules whose custom_instructions fall back to the top-level shared value.
+# peer_card is resolved separately: its instructions are additive on top of the
+# dream instructions, so falling back would inject the shared value twice.
+_SHARED_INSTRUCTION_MODULES = ("reasoning", "summary", "dialectic", "dream")
+
+
+def resolve_custom_instructions(
+    levels: list[tuple[str, dict[str, Any]]],
+    module: str,
+    *,
+    shared_fallback: bool = True,
+) -> tuple[str | None, str | None]:
+    """
+    Resolve a module's custom instructions across configuration levels.
+
+    The most specific level that sets a value wins. Within one level, the
+    module's own `custom_instructions` beats the top-level shared value. An
+    empty string is an explicit "none" and stops the fallback.
+
+    Args:
+        levels: (level name, normalized configuration dict), most specific first
+        module: Configuration section name, e.g. "summary"
+        shared_fallback: Whether to fall back to the top-level value
+
+    Returns:
+        (stripped instructions or None, source such as "session.shared" or
+        "workspace.summary", or None when no level set a value)
+    """
+    for level_name, level in levels:
+        value = (as_dict(level.get(module)) or {}).get("custom_instructions")
+        source = f"{level_name}.{module}"
+        if value is None and shared_fallback:
+            value = level.get("custom_instructions")
+            source = f"{level_name}.shared"
+        if isinstance(value, str):
+            return value.strip() or None, source
+    return None, None
 
 
 def normalize_configuration_dict(raw: dict[str, Any]) -> dict[str, Any]:
@@ -46,22 +88,12 @@ def normalize_configuration_dict(raw: dict[str, Any]) -> dict[str, Any]:
     """
     normalized: dict[str, Any] = dict(raw)
 
-    reasoning_raw = normalized.get("reasoning")
     reasoning_present = "reasoning" in normalized
-    reasoning: dict[str, Any]
-    if isinstance(reasoning_raw, dict):
-        reasoning = dict(cast(dict[str, Any], reasoning_raw))
-    else:
-        reasoning = {}
+    reasoning: dict[str, Any] = dict(as_dict(normalized.get("reasoning")) or {})
     reasoning_enabled_explicit = reasoning.get("enabled") is not None
 
     if not reasoning_enabled_explicit:
-        deriver_raw = normalized.get("deriver")
-        deriver: dict[str, Any]
-        if isinstance(deriver_raw, dict):
-            deriver = dict(cast(dict[str, Any], deriver_raw))
-        else:
-            deriver = {}
+        deriver: dict[str, Any] = dict(as_dict(normalized.get("deriver")) or {})
         if deriver.get("enabled") is not None:
             reasoning["enabled"] = bool(deriver["enabled"])
 
@@ -101,7 +133,10 @@ def get_configuration(
     """
     # Start with defaults
     config_dict: dict[str, Any] = {
-        "reasoning": {"enabled": settings.DERIVER.ENABLED},
+        "reasoning": {
+            "enabled": settings.DERIVER.ENABLED,
+            "custom_instructions": None,
+        },
         "peer_card": {
             "use": settings.PEER_CARD.ENABLED,
             "create": settings.PEER_CARD.ENABLED,
@@ -112,23 +147,36 @@ def get_configuration(
             "messages_per_long_summary": settings.SUMMARY.MESSAGES_PER_LONG_SUMMARY,
         },
         "dream": {"enabled": settings.DREAM.ENABLED},
+        "dialectic": {},
     }
 
-    # Apply overrides in order (Workspace -> Session -> Message)
-    # Note: deep_update modifies config_dict in place
-
-    if workspace is not None:
-        deep_update(config_dict, normalize_configuration_dict(workspace.configuration))
-
-    if session is not None:
-        deep_update(config_dict, normalize_configuration_dict(session.configuration))
-
-    if message_configuration is not None:
-        deep_update(
-            config_dict,
-            normalize_configuration_dict(
+    # Most specific first: Message -> Session -> Workspace
+    levels = [
+        (name, normalize_configuration_dict(raw))
+        for name, raw in (
+            (
+                "message",
                 message_configuration.model_dump(exclude_none=True)
+                if message_configuration is not None
+                else None,
             ),
+            ("session", session.configuration if session is not None else None),
+            ("workspace", workspace.configuration if workspace is not None else None),
         )
+        if raw is not None
+    ]
+
+    # Apply overrides least specific first; deep_update modifies config_dict in place
+    for _, level in reversed(levels):
+        deep_update(config_dict, level)
+
+    # custom_instructions don't merge field-by-field: a more specific level's
+    # shared value must beat a less specific level's module value.
+    for module in (*_SHARED_INSTRUCTION_MODULES, "peer_card"):
+        value, source = resolve_custom_instructions(
+            levels, module, shared_fallback=module != "peer_card"
+        )
+        config_dict[module]["custom_instructions"] = value
+        config_dict[module]["custom_instructions_source"] = source
 
     return ResolvedConfiguration(**config_dict)

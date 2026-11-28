@@ -1,12 +1,14 @@
 """
-Shared utilities for Honcho benchmark test runners.
+Shared utilities for Honcho benchmark test runners and evaluators.
 
 Contains the BaseRunner abstract class and RunnerConfig dataclass that provide
-a common framework for all benchmark runners (longmem, beam, locomo).
+a common framework for all benchmark runners (longmem, beam, locomo), as well
+as shared utilities for trace-based evaluators (molecular, coverage).
 """
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import time
@@ -15,18 +17,17 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from logging import Logger
 from pathlib import Path
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Generic, TypeVar, cast
 
 from anthropic import AsyncAnthropic
 from honcho import Honcho
 from honcho.api_types import SessionConfiguration, SummaryConfiguration
 from openai import AsyncOpenAI
 
+from src.config import REASONING_LEVELS, ReasoningLevel
 from src.telemetry.metrics_collector import MetricsCollector
 
-# Valid reasoning levels for dialectic chat
-ReasoningLevel = Literal["minimal", "low", "medium", "high", "max"]
-REASONING_LEVELS: list[str] = ["minimal", "low", "medium", "high", "max"]
+_logger = logging.getLogger(__name__)
 
 # Type variable for result types
 ResultT = TypeVar("ResultT")
@@ -95,7 +96,7 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
         "--base-url",
         type=str,
         default=None,
-        help="Base URL for remote Honcho instance (e.g., https://groudon.fly.dev). Overrides --base-api-port.",
+        help="Base URL for remote Honcho instance (e.g., https://api.example.com). Overrides --base-api-port.",
     )
 
     parser.add_argument(
@@ -195,22 +196,27 @@ def validate_common_arguments(args: argparse.Namespace) -> str | None:
     return None
 
 
-def configure_logging() -> logging.Logger:
+def configure_logging(
+    level: int = logging.WARNING,
+    name: str | None = None,
+) -> logging.Logger:
     """
     Configure logging for benchmark runners.
 
-    Sets up logging with WARNING level and suppresses HTTP request logs.
+    Sets up logging at the specified level and suppresses HTTP request logs.
+
+    Args:
+        level: Logging level (default: WARNING for runners, use INFO for evaluators)
+        name: Logger name (default: caller's __name__)
 
     Returns:
-        Logger instance for the calling module
+        Logger instance
     """
-    logging.basicConfig(
-        level=logging.WARNING, format="%(asctime)s - %(levelname)s - %(message)s"
-    )
+    logging.basicConfig(level=level, format="%(asctime)s - %(levelname)s - %(message)s")
     # Suppress HTTP request logs from the Honcho SDK
     logging.getLogger("httpx").setLevel(logging.ERROR)
     logging.getLogger("httpcore").setLevel(logging.ERROR)
-    return logging.getLogger(__name__)
+    return logging.getLogger(name or __name__)
 
 
 def create_anthropic_client(api_key: str | None = None) -> AsyncAnthropic:
@@ -277,6 +283,127 @@ def format_duration(seconds: float) -> str:
         return f"{hours}h {minutes}m"
 
 
+# ---------------------------------------------------------------------------
+# Trace parsing utilities (shared by trace-based evaluators)
+# ---------------------------------------------------------------------------
+
+
+def load_traces(path: Path) -> list[dict[str, Any]]:
+    """Load traces from JSON or JSONL file.
+
+    Attempts JSONL (one object per line) first; falls back to standard JSON
+    (array or single object).  Returns an empty list when the file cannot be
+    read or parsed.
+    """
+    traces: list[dict[str, Any]] = []
+
+    # --- Attempt 1: try JSONL (one JSON object per line) ---
+    try:
+        with open(path) as f:
+            first_line = f.readline().strip()
+            if first_line and not first_line.startswith("["):
+                f.seek(0)
+                for line_no, line in enumerate(f, 1):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        traces.append(cast(dict[str, Any], json.loads(line)))
+                    except json.JSONDecodeError:
+                        _logger.debug(
+                            "%s:%d: skipping malformed JSON line", path, line_no
+                        )
+                        continue
+                if traces:
+                    return traces
+    except json.JSONDecodeError:
+        _logger.warning("Failed to parse %s as JSONL", path)
+    except OSError:
+        _logger.exception("Could not read trace file %s", path)
+        return []
+
+    # --- Attempt 2: try standard JSON (array or single object) ---
+    try:
+        with open(path) as f:
+            data = cast(dict[str, Any] | list[dict[str, Any]], json.load(f))
+    except json.JSONDecodeError:
+        _logger.exception("Failed to parse %s as JSON", path)
+        return []
+    except OSError:
+        _logger.exception("Could not read trace file %s", path)
+        return []
+
+    if isinstance(data, list):
+        return data
+    return [data]
+
+
+def extract_propositions(trace: dict[str, Any]) -> list[str]:
+    """Extract propositions from trace output."""
+    output = trace.get("output")
+    if not isinstance(output, dict):
+        return []
+    output_d = cast(dict[str, Any], output)
+    content = output_d.get("content")
+    if not isinstance(content, dict):
+        return []
+    content_d = cast(dict[str, Any], content)
+    explicit = content_d.get("explicit")
+    if not isinstance(explicit, list):
+        return []
+    results: list[str] = []
+    for raw_item in cast(list[Any], explicit):
+        item = cast(dict[str, Any], raw_item)
+        if isinstance(raw_item, dict) and "content" in item:
+            results.append(str(item["content"]))
+    return results
+
+
+def extract_messages(trace: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract source messages from trace input."""
+    input_data = trace.get("input")
+    if not isinstance(input_data, dict):
+        return []
+    input_d = cast(dict[str, Any], input_data)
+    prompt = input_d.get("prompt", "")
+    if not isinstance(prompt, str):
+        return []
+
+    messages: list[dict[str, Any]] = []
+    if "<messages>" in prompt:
+        section = prompt.split("<messages>")[1].split("</messages>")[0]
+        for line in section.strip().split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(" ", 3)
+            if len(parts) >= 3:
+                speaker = parts[2].rstrip(":")
+                text = parts[3] if len(parts) > 3 else ""
+                if "->->" in text:
+                    text = text.split("->->")[0].strip()
+                messages.append({"speaker": speaker, "text": text})
+    return messages
+
+
+def extract_peer_name(trace: dict[str, Any]) -> str:
+    """Extract peer name from propositions."""
+    for prop in extract_propositions(trace):
+        prop_lower = prop.lower()
+        for pattern in ["name is", "is named", "called"]:
+            if pattern in prop_lower:
+                parts = prop_lower.split(pattern)
+                if len(parts) > 1:
+                    name = parts[1].strip().rstrip(".").split()[0]
+                    return name.capitalize()
+    return "user"
+
+
+def extract_conversation_id(trace: dict[str, Any], index: int) -> str:
+    """Extract or generate conversation ID."""
+    return trace.get("conversation_id", trace.get("id", f"trace_{index:04d}"))
+
+
 class BaseRunner(ABC, Generic[ResultT]):
     """
     Abstract base class for benchmark runners.
@@ -311,10 +438,6 @@ class BaseRunner(ABC, Generic[ResultT]):
             f"{self.get_metrics_prefix()}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         )
         self.logger: Logger = configure_logging()
-        # Semaphore for rate limiting concurrent item execution
-        self._concurrency_semaphore: asyncio.Semaphore | None = (
-            asyncio.Semaphore(config.max_concurrent) if config.max_concurrent else None
-        )
 
     # -------------------------------------------------------------------------
     # Abstract methods - must be implemented by subclasses
@@ -373,6 +496,15 @@ class BaseRunner(ABC, Generic[ResultT]):
         """Return list of peer IDs to trigger dreams for."""
         ...
 
+    def get_dream_session_ids(self, ctx: ItemContext, _item: Any) -> list[str]:
+        """Return session IDs to use for dream scheduling.
+
+        Subclasses can override this when ingestion stores messages across
+        multiple sessions and each session should be included in dream
+        scheduling.
+        """
+        return [ctx.session_id]
+
     @abstractmethod
     async def execute_questions(self, ctx: ItemContext, item: Any) -> ResultT:
         """
@@ -420,59 +552,64 @@ class BaseRunner(ABC, Generic[ResultT]):
             print(f"Limiting to {self.config.max_concurrent} concurrent item(s)")
 
         overall_start = time.time()
-        all_results: list[ResultT] = []
+        all_results: list[ResultT | None] = [None] * len(items)
 
-        # Process in batches
-        batch_size = self.config.batch_size
-        for i in range(0, len(items), batch_size):
-            batch = items[i : i + batch_size]
-            batch_num = (i // batch_size) + 1
-            total_batches = (len(items) + batch_size - 1) // batch_size
+        # Two-level concurrency:
+        # - inflight_sem limits how many items may be in the pipeline at once
+        # - active_sem limits how many items may actively hit Honcho at once
+        # Items release active_sem while waiting on queue polling so other work
+        # can progress, but inflight_sem prevents an unlimited thundering herd.
+        concurrency = self.config.max_concurrent or self.config.batch_size
+        inflight_sem = asyncio.Semaphore(concurrency)
+        active_sem = asyncio.Semaphore(concurrency)
 
-            print(f"\n{'=' * 60}")
-            print(f"Processing batch {batch_num}/{total_batches} ({len(batch)} items)")
-            print(f"{'=' * 60}")
+        async def _run_item(index: int, item: Any) -> None:
+            async with inflight_sem:
+                result = await self.execute_item(
+                    item,
+                    self._get_honcho_url(index),
+                    active_sem=active_sem,
+                )
+                all_results[index] = result
 
-            # Run items in batch concurrently (with optional rate limiting)
-            batch_results = await asyncio.gather(
-                *[
-                    self._execute_item_with_limit(item, self._get_honcho_url(i + idx))
-                    for idx, item in enumerate(batch)
-                ]
-            )
-
-            all_results.extend(batch_results)
+        tasks = [
+            asyncio.create_task(_run_item(index, item))
+            for index, item in enumerate(items)
+        ]
+        await asyncio.gather(*tasks)
 
         overall_duration = time.time() - overall_start
 
         # Finalize metrics
         self.metrics_collector.finalize_collection()
 
-        return all_results, overall_duration
+        missing_indexes = [
+            index for index, result in enumerate(all_results) if result is None
+        ]
+        if missing_indexes:
+            raise RuntimeError(
+                f"Missing benchmark results for item indexes: {missing_indexes}"
+            )
 
-    async def _execute_item_with_limit(self, item: Any, honcho_url: str) -> ResultT:
-        """Wrapper that applies concurrency limiting if configured."""
-        if self._concurrency_semaphore:
-            async with self._concurrency_semaphore:
-                return await self.execute_item(item, honcho_url)
-        return await self.execute_item(item, honcho_url)
+        return [cast(ResultT, result) for result in all_results], overall_duration
 
-    async def execute_item(self, item: Any, honcho_url: str) -> ResultT:
+    async def execute_item(
+        self,
+        item: Any,
+        honcho_url: str,
+        active_sem: asyncio.Semaphore | None = None,
+    ) -> ResultT:
         """
         Execute a single benchmark item.
 
-        This method orchestrates the standard flow:
-        1. Create workspace and client
-        2. Setup peers and session
-        3. Ingest messages
-        4. Wait for queue to empty
-        5. Trigger dreams
-        6. Execute questions
-        7. Cleanup (if configured)
+        Active work (setup, ingest, dream scheduling, query execution) acquires
+        ``active_sem`` when provided. Idle queue polling releases that slot so
+        other items can continue making forward progress.
 
         Args:
             item: The item to process
             honcho_url: URL of the Honcho instance to use
+            active_sem: Optional semaphore limiting active I/O phases
 
         Returns:
             Result for this item
@@ -496,21 +633,22 @@ class BaseRunner(ABC, Generic[ResultT]):
         start_time = time.time()
 
         try:
-            # Setup peers
-            await self.setup_peers(ctx, item)
+            # Setup peers/session and ingest under the active semaphore.
+            if active_sem:
+                await active_sem.acquire()
+            try:
+                await self.setup_peers(ctx, item)
+                await self.setup_session(ctx, item)
 
-            # Setup session
-            await self.setup_session(ctx, item)
-
-            # Ingest messages
-            print(f"[{workspace_id}] Ingesting messages...")
-            message_count = await self.ingest_messages(ctx, item)
-            print(f"[{workspace_id}] Ingested {message_count} messages")
+                print(f"[{workspace_id}] Ingesting messages...")
+                message_count = await self.ingest_messages(ctx, item)
+                print(f"[{workspace_id}] Ingested {message_count} messages")
+            finally:
+                if active_sem:
+                    active_sem.release()
 
             # Wait for deriver queue
             print(f"[{workspace_id}] Waiting for deriver queue to empty...")
-            await asyncio.sleep(1)  # Give time for tasks to be queued
-
             queue_empty = await self._wait_for_queue_empty(ctx.honcho_client)
             if not queue_empty:
                 raise TimeoutError(
@@ -518,19 +656,85 @@ class BaseRunner(ABC, Generic[ResultT]):
                 )
 
             # Trigger dreams
-            print(f"[{workspace_id}] Deriver queue empty. Triggering dreams...")
-            for observer in self.get_dream_observers(item):
-                success = await self._trigger_dream(
-                    ctx.honcho_client, workspace_id, observer, session_id
+            dream_observers = self.get_dream_observers(item)
+            dream_session_ids = self.get_dream_session_ids(ctx, item)
+            if not dream_session_ids:
+                raise ValueError(
+                    f"No dream session IDs available for {workspace_id}. "
+                    + "Dream scheduling requires at least one session id."
                 )
-                if not success:
+
+            print(
+                f"[{workspace_id}] Deriver queue empty. Triggering dreams for "
+                + f"{len(dream_observers)} observer(s) across "
+                + f"{len(dream_session_ids)} session(s)..."
+            )
+
+            if self.config.skip_dream:
+                print(f"[{workspace_id}] Skipping dreams (--skip-dream)")
+            else:
+
+                async def _schedule_dream(
+                    observer: str,
+                    session_id: str,
+                ) -> bool:
+                    try:
+                        if active_sem:
+                            await active_sem.acquire()
+                        try:
+                            await ctx.honcho_client.aio.schedule_dream(
+                                observer=observer,
+                                session=session_id,
+                                observed=observer,
+                            )
+                        finally:
+                            if active_sem:
+                                active_sem.release()
+                        print(
+                            f"[{workspace_id}] Dream triggered for "
+                            + f"{observer}/{observer} in {session_id}"
+                        )
+                        return True
+                    except Exception as e:
+                        print(
+                            f"[{workspace_id}] ERROR: Dream trigger exception "
+                            + f"for {observer} in {session_id}: {e}"
+                        )
+                        return False
+
+                dream_results = await asyncio.gather(
+                    *[
+                        _schedule_dream(observer, dream_session_id)
+                        for observer in dream_observers
+                        for dream_session_id in dream_session_ids
+                    ]
+                )
+
+                if all(dream_results):
+                    success = await self._wait_for_queue_empty(ctx.honcho_client)
+                    if success:
+                        print(f"[{workspace_id}] All dreams completed")
+                    else:
+                        print(f"[{workspace_id}] Dreams timed out")
+                elif any(dream_results):
+                    failed = [i for i, ok in enumerate(dream_results) if not ok]
                     print(
-                        f"[{workspace_id}] Warning: Dream for {observer} did not complete"
+                        f"[{workspace_id}] Warning: {len(failed)} of "
+                        + f"{len(dream_results)} dream schedules failed"
                     )
+                    await self._wait_for_queue_empty(ctx.honcho_client)
+                else:
+                    print(f"[{workspace_id}] Warning: No dreams were scheduled")
 
             # Execute questions
             print(f"[{workspace_id}] Executing questions...")
-            result = await self.execute_questions(ctx, item)
+            if active_sem:
+                await active_sem.acquire()
+            try:
+                result = await self.execute_questions(ctx, item)
+            finally:
+                if active_sem:
+                    active_sem.release()
 
             # Cleanup
             if self.config.cleanup_workspace:
@@ -612,13 +816,15 @@ class BaseRunner(ABC, Generic[ResultT]):
     async def _wait_for_queue_empty(
         self, honcho_client: Honcho, session_id: str | None = None
     ) -> bool:
-        """Wait for the deriver queue to be empty."""
+        """Wait for the deriver queue to be empty with exponential backoff."""
         start_time = time.time()
+        delay = 0.2
         while True:
             try:
                 status = await honcho_client.aio.queue_status(session=session_id)
             except Exception:
-                await asyncio.sleep(1)
+                await asyncio.sleep(delay)
+                delay = min(delay * 1.5, 2.0)
                 if time.time() - start_time >= self.config.timeout_seconds:
                     return False
                 continue
@@ -628,7 +834,8 @@ class BaseRunner(ABC, Generic[ResultT]):
 
             if time.time() - start_time >= self.config.timeout_seconds:
                 return False
-            await asyncio.sleep(1)
+            await asyncio.sleep(delay)
+            delay = min(delay * 1.5, 2.0)
 
     async def _trigger_dream(
         self,
@@ -662,8 +869,6 @@ class BaseRunner(ABC, Generic[ResultT]):
 
         print(f"[{workspace_id}] Dream triggered for {observer}/{observed}")
 
-        # Wait for dream to complete
-        await asyncio.sleep(2)
         success = await self._wait_for_queue_empty(honcho_client)
         if success:
             print(f"[{workspace_id}] Dream for {observer} completed")

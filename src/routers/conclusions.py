@@ -1,14 +1,21 @@
 import logging
 
 from fastapi import APIRouter, Body, Depends, Path, Query
-from fastapi_pagination import Page
-from fastapi_pagination.ext.sqlalchemy import apaginate
+from fastapi_pagination.bases import AbstractParams
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, schemas
-from src.dependencies import db
+from src.dependencies import db, read_db
 from src.exceptions import ResourceNotFoundException, ValidationException
 from src.security import require_auth
+from src.telemetry.events import EmbeddingCallPurpose
+from src.utils.pagination import (
+    CursorPage,
+    Page,
+    paginate_offset_or_cursor,
+    pagination_params,
+)
+from src.utils.types import embedding_call_purpose
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +60,7 @@ async def create_conclusions(
 
 @router.post(
     "/list",
-    response_model=Page[schemas.Conclusion],
+    response_model=Page[schemas.Conclusion] | CursorPage[schemas.Conclusion],
 )
 async def list_conclusions(
     workspace_id: str = Path(...),
@@ -65,10 +72,14 @@ async def list_conclusions(
         False,
         description="Whether to reverse the order of results",
     ),
-    db: AsyncSession = db,
+    params: AbstractParams = Depends(pagination_params),
+    db: AsyncSession = read_db,
 ):
     """
     List Conclusions using optional filters, ordered by recency unless `reverse` is true. Results are paginated.
+
+    Pass `cursor` (empty for the first page) to use cursor pagination, which
+    skips the total count and stays fast at any depth.
     """
     filters = None
     if options and hasattr(options, "filters"):
@@ -82,7 +93,7 @@ async def list_conclusions(
         reverse=reverse or False,
     )
 
-    return await apaginate(db, stmt)
+    return await paginate_offset_or_cursor(db, stmt, params)
 
 
 @router.post(
@@ -95,7 +106,7 @@ async def query_conclusions(
         ...,
         description="Semantic search parameters for Conclusions",
     ),
-    db: AsyncSession = db,
+    db: AsyncSession = read_db,
 ) -> list[schemas.Conclusion]:
     """
     Query Conclusions using semantic search. Use `top_k` to control the number of results returned.
@@ -108,20 +119,48 @@ async def query_conclusions(
 
     if not observer or not observed:
         raise ValidationException(
-            "observer and observed must be specified for semantic search"
+            "observer and observed must be specified for semantic search. "
+            + "Pass them inside the 'filters' object, e.g. "
+            + '{"query": "...", "filters": {"observer": "alice", "observed": "bob"}}. '
+            + "Both 'observer'/'observer_id' and 'observed'/'observed_id' are accepted."
         )
 
-    documents = await crud.query_documents(
+    with embedding_call_purpose(
+        EmbeddingCallPurpose.GENERIC_DOCUMENT_SEARCH.value,
+        workspace_name=workspace_id,
+        parent_category="api",
+    ):
+        documents = await crud.query_documents(
+            db,
+            workspace_name=workspace_id,
+            query=body.query,
+            observer=observer,
+            observed=observed,
+            filters=body.filters,
+            max_distance=body.distance,
+            top_k=body.top_k,
+        )
+    return [schemas.Conclusion.model_validate(doc) for doc in documents]
+
+
+@router.get(
+    "/{conclusion_id}",
+    response_model=schemas.Conclusion,
+)
+async def get_conclusion(
+    workspace_id: str = Path(...),
+    conclusion_id: str = Path(...),
+    db: AsyncSession = read_db,
+) -> schemas.Conclusion:
+    """Get a single Conclusion by ID."""
+    documents = await crud.get_documents_by_ids(
         db,
         workspace_name=workspace_id,
-        query=body.query,
-        observer=observer,
-        observed=observed,
-        filters=body.filters,
-        max_distance=body.distance,
-        top_k=body.top_k,
+        document_ids=[conclusion_id],
     )
-    return [schemas.Conclusion.model_validate(doc) for doc in documents]
+    if not documents:
+        raise ResourceNotFoundException("Conclusion not found")
+    return schemas.Conclusion.model_validate(documents[0])
 
 
 @router.delete(
@@ -137,7 +176,9 @@ async def delete_conclusion(
     """
     Delete a single Conclusion by ID.
 
-    This action cannot be undone.
+    Also deletes any copy Representation History kept of it, so it reads as
+    `unavailable` in every dream that references it. A conclusion a dream has
+    already removed can be deleted this way too. This action cannot be undone.
     """
     try:
         await crud.delete_document_by_id(

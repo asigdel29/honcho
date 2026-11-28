@@ -3,7 +3,7 @@
 
 This module provides async accessor classes that wrap the main SDK classes
 and provide async versions of all operations. Access via the `.aio` property
-on Honcho, Peer, Session, and ConclusionScope instances.
+on Honcho, Peer, Session, and ConclusionsView instances.
 
 Example:
     ```python
@@ -24,14 +24,26 @@ from __future__ import annotations
 import json
 import logging
 import warnings
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
 
-from pydantic import ConfigDict, Field, validate_call
+from pydantic import BaseModel, ConfigDict, Field, validate_call
 
 from .api_types import (
     ConclusionResponse,
+    DreamRunDetailResponse,
+    DreamRunResponse,
+    IngestDeriveResponse,
+    IngestLinkResponse,
+    IngestPerson,
+    IngestRecord,
+    IngestRecordResult,
+    IngestResetResponse,
+    IngestResponse,
+    IngestSession,
+    IngestStatusResponse,
+    IngestUnlinkResponse,
     MessageCreateParams,
     MessageResponse,
     PeerCardResponse,
@@ -40,34 +52,56 @@ from .api_types import (
     PeerResponse,
     QueueStatusResponse,
     RepresentationResponse,
+    ScopeBackfillJob,
+    ScopeResponse,
+    ScopeStatusResponse,
     SessionConfiguration,
     SessionPeerConfig,
     SessionResponse,
     WorkspaceConfiguration,
     WorkspaceResponse,
 )
-from .base import PeerBase, SessionBase
-from .conclusions import Conclusion
+from .base import PeerBase, ScopeBase, SessionBase
+from .conclusions import (
+    _LIST_PAGE_CAP,
+    _VIEW_RESERVED,
+    Conclusion,
+    _reject_reserved_filter_keys,
+    _require_view,
+)
 from .http import routes
+from .ingest import ingest_batches, offset_results
 from .message import Message
 from .mixins import AsyncMetadataConfigMixin
 from .pagination import AsyncPage
 from .session_context import SessionContext, SessionSummaries, Summary
-from .types import AsyncDialecticStreamResponse
+from .types import AsyncDialecticStreamResponse, ChatResponse
 from .utils import (
+    SSEStreamParser,
     datetime_to_iso,
     normalize_peers_to_dict,
     parse_sse_astream,
     prepare_file_for_upload,
     resolve_id,
+    resolve_scope_membership,
+    resolve_scope_session,
+    scope_context_fields,
+    scope_recall_fields,
+    validate_scope_id,
 )
 
 if TYPE_CHECKING:
     from .client import Honcho
-    from .conclusions import ConclusionScope
+    from .conclusions import ConclusionsView, WorkspaceConclusions
 
 from .conclusions import ConclusionCreateParams
-from .peer import Peer
+from .peer import (
+    Peer,
+    TResponseFormat,
+    parse_chat_response,
+    serialize_response_format,
+)
+from .scope import Scope
 from .session import Session
 
 logger = logging.getLogger(__name__)
@@ -75,8 +109,10 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "HonchoAio",
     "PeerAio",
+    "ScopeAio",
     "SessionAio",
-    "ConclusionScopeAio",
+    "ConclusionsViewAio",
+    "WorkspaceConclusionsAio",
 ]
 
 
@@ -92,43 +128,54 @@ class HonchoAio(AsyncMetadataConfigMixin):
     _honcho: "Honcho"
 
     def __init__(self, honcho: "Honcho") -> None:
+        """Create an async view backed by a sync Honcho client."""
         self._honcho = honcho
 
     # AsyncMetadataConfigMixin implementation
     def _get_async_http_client(self):
+        """Return the async HTTP client used by metadata helpers."""
         return self._honcho._async_http_client
 
     def _get_fetch_route(self) -> str:
+        """Return the workspace fetch route for metadata helpers."""
         return routes.workspaces()
 
     def _get_update_route(self) -> str:
+        """Return the workspace update route for metadata helpers."""
         return routes.workspace(self._honcho.workspace_id)
 
     def _get_fetch_body(self) -> dict[str, Any]:
-        return {"id": self._honcho.workspace_id}
+        """Return the request body used to fetch this workspace."""
+        return self._honcho._workspace_body()
 
     def _parse_response(
         self, data: dict[str, Any]
     ) -> tuple[dict[str, object], dict[str, object]]:
+        """Parse workspace metadata and configuration from an API response."""
         workspace = WorkspaceResponse.model_validate(data)
+        self._honcho._uid = workspace.uid
         # Return configuration as dict for mixin compatibility
         return workspace.metadata or {}, workspace.configuration.model_dump(
             exclude_none=True
         )
 
     def _set_metadata(self, metadata: dict[str, object]) -> None:
+        """Update cached workspace metadata on the parent client."""
         self._honcho._metadata = metadata
 
     def _set_configuration(self, configuration: dict[str, object]) -> None:
+        """Update cached workspace configuration on the parent client."""
         # Convert dict to typed configuration
         self._honcho._configuration = WorkspaceConfiguration.model_validate(
             configuration
         )
 
     def _get_metadata(self) -> dict[str, object]:
+        """Return cached workspace metadata from the parent client."""
         return self._honcho._metadata or {}
 
     def _get_configuration(self) -> dict[str, object]:
+        """Return cached workspace configuration from the parent client."""
         if self._honcho._configuration is None:
             return {}
         return self._honcho._configuration.model_dump(exclude_none=True)
@@ -139,12 +186,17 @@ class HonchoAio(AsyncMetadataConfigMixin):
             self._get_fetch_route(), body=self._get_fetch_body()
         )
         workspace = WorkspaceResponse.model_validate(data)
+        self._honcho._uid = workspace.uid
         self._honcho._metadata = workspace.metadata or {}
         self._honcho._configuration = workspace.configuration
         return self._honcho._configuration
 
     async def set_configuration(self, configuration: WorkspaceConfiguration) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
-        """Set configuration on the server asynchronously."""
+        """Replace workspace configuration and update the cache asynchronously.
+
+        Pass WorkspaceConfiguration() to clear explicit settings and use system
+        defaults. Settings omitted from the object are removed.
+        """
         await self._get_async_http_client().put(
             self._get_update_route(),
             body={"configuration": configuration.model_dump(exclude_none=True)},
@@ -167,57 +219,75 @@ class HonchoAio(AsyncMetadataConfigMixin):
             configuration: Optional configuration to set for this peer.
 
         Returns:
-            A Peer object
+            A Peer object with cached values from the API response.
         """
-        if configuration is not None or metadata is not None:
-            await self._honcho._ensure_workspace_async()
-            body: dict[str, Any] = {"id": id}
-            if metadata is not None:
-                body["metadata"] = metadata
-            if configuration is not None:
-                body["configuration"] = configuration.model_dump(exclude_none=True)
+        await self._honcho._ensure_workspace_async()
+        body: dict[str, Any] = {"id": id}
+        if metadata is not None:
+            body["metadata"] = metadata
+        if configuration is not None:
+            body["configuration"] = configuration.model_dump(exclude_none=True)
 
-            data = await self._honcho._async_http_client.post(
-                routes.peers(self._honcho.workspace_id), body=body
-            )
-            peer_data = PeerResponse.model_validate(data)
-            return Peer(
-                id,
-                self._honcho,
-                metadata=peer_data.metadata,
-                configuration=peer_data.configuration,
-            )
-
-        return Peer(id, self._honcho, metadata=metadata, configuration=configuration)
+        data = await self._honcho._async_http_client.post(
+            routes.peers(self._honcho.workspace_id), body=body
+        )
+        peer_data = PeerResponse.model_validate(data)
+        return Peer(
+            id,
+            self._honcho,
+            metadata=peer_data.metadata,
+            configuration=peer_data.configuration,
+            created_at=peer_data.created_at,
+            uid=peer_data.uid,
+        )
 
     async def peers(
-        self, filters: dict[str, object] | None = None
+        self,
+        filters: dict[str, object] | None = None,
+        *,
+        page: int = 1,
+        size: int = 50,
+        reverse: bool = False,
     ) -> AsyncPage[PeerResponse, Peer]:
         """
         Get all peers in the current workspace asynchronously.
 
-        Returns:
-            An AsyncPage of Peer objects
+        Args:
+            filters: Optional filter criteria.
+            page: Page number (1-indexed). Default: 1.
+            size: Number of items per page. Default: 50.
+            reverse: If True, reverses the default ordering. Default: False.
         """
         await self._honcho._ensure_workspace_async()
+        query: dict[str, Any] = {"page": page, "size": size}
+        if reverse:
+            query["reverse"] = "true"
         data = await self._honcho._async_http_client.post(
             routes.peers_list(self._honcho.workspace_id),
             body={"filters": filters} if filters else None,
+            query=query,
         )
 
         def transform(peer: PeerResponse) -> Peer:
+            """Convert a peer API response into a Peer SDK object."""
             return Peer(
                 peer.id,
                 self._honcho,
                 metadata=peer.metadata,
                 configuration=peer.configuration,
+                created_at=peer.created_at,
+                uid=peer.uid,
             )
 
-        async def fetch_next(page: int) -> AsyncPage[PeerResponse, Peer]:
+        async def fetch_next(next_page: int) -> AsyncPage[PeerResponse, Peer]:
+            """Fetch the next page while preserving filters and ordering."""
+            next_query: dict[str, Any] = {"page": next_page, "size": size}
+            if reverse:
+                next_query["reverse"] = "true"
             next_data = await self._honcho._async_http_client.post(
                 routes.peers_list(self._honcho.workspace_id),
                 body={"filters": filters} if filters else None,
-                query={"page": page},
+                query=next_query,
             )
             return AsyncPage(next_data, PeerResponse, transform, fetch_next)
 
@@ -229,6 +299,15 @@ class HonchoAio(AsyncMetadataConfigMixin):
         *,
         metadata: dict[str, object] | None = None,
         configuration: SessionConfiguration | None = None,
+        peers: str
+        | PeerBase
+        | tuple[str, SessionPeerConfig]
+        | tuple[PeerBase, SessionPeerConfig]
+        | list[PeerBase | str]
+        | list[tuple[PeerBase | str, SessionPeerConfig]]
+        | list[PeerBase | str | tuple[PeerBase | str, SessionPeerConfig]]
+        | None = None,
+        scopes: Sequence[str | ScopeBase] | None = None,
     ) -> Session:
         """
         Get or create a session with the given ID asynchronously.
@@ -237,81 +316,274 @@ class HonchoAio(AsyncMetadataConfigMixin):
             id: Unique identifier for the session within the workspace.
             metadata: Optional metadata dictionary to associate with this session.
             configuration: Optional configuration to set for this session.
+            peers: Optional peers to attach to the session at creation. Accepts the
+                same shape as Session.add_peers (peer ID string, Peer object, list
+                of either, or tuples with SessionPeerConfig).
+            scopes: Optional scopes this session should join, as IDs or Scope
+                objects. Each scope is created if it does not exist yet. Attaching
+                at creation avoids the asynchronous backfill a later
+                ``scope.add_sessions()`` triggers, since there is no history to
+                copy.
 
         Returns:
-            A Session object
+            A Session object with cached values from the API response.
         """
-        if configuration is not None or metadata is not None:
-            await self._honcho._ensure_workspace_async()
-            body: dict[str, Any] = {"id": id}
-            if metadata is not None:
-                body["metadata"] = metadata
-            if configuration is not None:
-                body["configuration"] = configuration.model_dump(exclude_none=True)
+        await self._honcho._ensure_workspace_async()
+        body: dict[str, Any] = {"id": id}
+        if metadata is not None:
+            body["metadata"] = metadata
+        if configuration is not None:
+            body["configuration"] = configuration.model_dump(exclude_none=True)
+        if peers is not None:
+            body["peers"] = normalize_peers_to_dict(peers)
+        if scopes is not None:
+            body["scopes"] = [validate_scope_id(resolve_id(scope)) for scope in scopes]
 
-            data = await self._honcho._async_http_client.post(
-                routes.sessions(self._honcho.workspace_id), body=body
-            )
-            session_data = SessionResponse.model_validate(data)
-            return Session(
-                id,
-                self._honcho,
-                metadata=session_data.metadata,
-                configuration=session_data.configuration,
-            )
-
-        return Session(id, self._honcho, metadata=metadata, configuration=configuration)
+        data = await self._honcho._async_http_client.post(
+            routes.sessions(self._honcho.workspace_id), body=body
+        )
+        session_data = SessionResponse.model_validate(data)
+        return Session(
+            id,
+            self._honcho,
+            metadata=session_data.metadata,
+            configuration=SessionConfiguration.model_validate(
+                session_data.configuration.model_dump()
+            ),
+            created_at=session_data.created_at,
+            uid=session_data.uid,
+            is_active=session_data.is_active,
+        )
 
     async def sessions(
-        self, filters: dict[str, object] | None = None
+        self,
+        filters: dict[str, object] | None = None,
+        *,
+        page: int = 1,
+        size: int = 50,
+        reverse: bool = False,
+        scope: str | None = None,
+        in_no_scope: bool = False,
+        include_scopes: bool = False,
     ) -> AsyncPage[SessionResponse, Session]:
         """
         Get all sessions in the current workspace asynchronously.
 
-        Returns:
-            An AsyncPage of Session objects
+        Args:
+            filters: Optional filter criteria.
+            page: Page number (1-indexed). Default: 1.
+            size: Number of items per page. Default: 50.
+            reverse: If True, reverses the default ordering. Default: False.
+            scope: Only list sessions in this scope. The server returns 404 if the
+                scope does not exist.
+            in_no_scope: Only list sessions that are in no scope. Mutually
+                exclusive with ``scope``.
+            include_scopes: Set each returned session's ``scopes`` to the names of
+                the scopes it is in. Default: False.
         """
         await self._honcho._ensure_workspace_async()
+        body: dict[str, Any] = {}
+        if filters:
+            body["filters"] = filters
+        if scope is not None:
+            body["scope"] = scope
+        if in_no_scope:
+            body["in_no_scope"] = True
+        query: dict[str, Any] = {"page": page, "size": size}
+        if reverse:
+            query["reverse"] = "true"
+        if include_scopes:
+            query["include_scopes"] = "true"
         data = await self._honcho._async_http_client.post(
             routes.sessions_list(self._honcho.workspace_id),
-            body={"filters": filters} if filters else None,
+            body=body or None,
+            query=query,
         )
 
         def transform(session: SessionResponse) -> Session:
+            """Convert a session API response into a Session SDK object."""
             return Session(
                 session.id,
                 self._honcho,
                 metadata=session.metadata,
                 configuration=session.configuration,
+                created_at=session.created_at,
+                uid=session.uid,
+                is_active=session.is_active,
+                scopes=session.scopes,
             )
 
-        async def fetch_next(page: int) -> AsyncPage[SessionResponse, Session]:
+        async def fetch_next(next_page: int) -> AsyncPage[SessionResponse, Session]:
+            """Fetch the next page while preserving filters and ordering."""
+            next_query = {**query, "page": next_page}
             next_data = await self._honcho._async_http_client.post(
                 routes.sessions_list(self._honcho.workspace_id),
-                body={"filters": filters} if filters else None,
-                query={"page": page},
+                body=body or None,
+                query=next_query,
             )
             return AsyncPage(next_data, SessionResponse, transform, fetch_next)
 
         return AsyncPage(data, SessionResponse, transform, fetch_next)
 
+    async def scope(
+        self,
+        id: str,  # noqa: A002
+        *,
+        metadata: dict[str, object] | None = None,
+    ) -> Scope:
+        """
+        Get or create a scope with the given ID asynchronously.
+
+        A scope is a named set of sessions that acts as a visibility boundary:
+        recall performed through the scope sees only what happened in its sessions,
+        while the underlying peer keeps its single unified representation of
+        everything.
+
+        Args:
+            id: Unprefixed scope name, unique within the workspace.
+            metadata: Optional metadata dictionary to associate with this scope.
+
+        Returns:
+            A Scope object for managing membership.
+
+        Raises:
+            ValueError: If the scope ID is invalid.
+        """
+        validate_scope_id(id)
+        await self._honcho._ensure_workspace_async()
+        body: dict[str, Any] = {"id": id}
+        if metadata is not None:
+            body["metadata"] = metadata
+
+        data = await self._honcho._async_http_client.post(
+            routes.scopes(self._honcho.workspace_id), body=body
+        )
+        scope_data = ScopeResponse.model_validate(data)
+        return Scope(
+            id,
+            self._honcho,
+            metadata=scope_data.metadata,
+            created_at=scope_data.created_at,
+        )
+
+    async def get_scope(
+        self,
+        id: str,  # noqa: A002
+    ) -> Scope:
+        """
+        Get an existing scope by ID asynchronously, without creating it.
+
+        Unlike :meth:`scope`, this never creates the scope, so it is safe for
+        lookups where a typo must not provision a new recall boundary.
+
+        Args:
+            id: Unprefixed scope name, unique within the workspace.
+
+        Returns:
+            A Scope object for managing membership.
+
+        Raises:
+            ValueError: If the scope ID is invalid.
+            NotFoundError: If no scope with this ID exists in the workspace.
+        """
+        validate_scope_id(id)
+        await self._honcho._ensure_workspace_async()
+        data = await self._honcho._async_http_client.get(
+            routes.scope(self._honcho.workspace_id, id)
+        )
+        scope_data = ScopeResponse.model_validate(data)
+        return Scope(
+            id,
+            self._honcho,
+            metadata=scope_data.metadata,
+            created_at=scope_data.created_at,
+        )
+
+    async def scopes(
+        self,
+        filters: dict[str, object] | None = None,
+        *,
+        page: int = 1,
+        size: int = 50,
+        reverse: bool = False,
+        include_session_count: bool = False,
+    ) -> AsyncPage[ScopeResponse, Scope]:
+        """
+        Get all scopes in the current workspace asynchronously.
+
+        Args:
+            filters: Optional filter criteria. ``id`` matches the scope name, e.g.
+                ``{"id": {"icontains": "sup"}}``.
+            page: Page number (1-indexed). Default: 1.
+            size: Number of items per page. Default: 50.
+            reverse: If True, reverses the default ordering. Default: False.
+            include_session_count: Set each returned scope's ``session_count``.
+                Default: False.
+        """
+        await self._honcho._ensure_workspace_async()
+
+        async def fetch(next_page: int) -> dict[str, Any]:
+            """Fetch one page of scopes with the caller's filters and options."""
+            query: dict[str, Any] = {"page": next_page, "size": size}
+            if reverse:
+                query["reverse"] = "true"
+            if include_session_count:
+                query["include_session_count"] = "true"
+            return await self._honcho._async_http_client.post(
+                routes.scopes_list(self._honcho.workspace_id),
+                body={"filters": filters} if filters else None,
+                query=query,
+            )
+
+        def transform(scope: ScopeResponse) -> Scope:
+            """Convert a scope API response into a Scope SDK object."""
+            return Scope(
+                scope.id,
+                self._honcho,
+                metadata=scope.metadata,
+                created_at=scope.created_at,
+                session_count=scope.session_count,
+            )
+
+        async def fetch_next(next_page: int) -> AsyncPage[ScopeResponse, Scope]:
+            return AsyncPage(
+                await fetch(next_page), ScopeResponse, transform, fetch_next
+            )
+
+        return AsyncPage(await fetch(page), ScopeResponse, transform, fetch_next)
+
     async def workspaces(
-        self, filters: dict[str, object] | None = None
+        self,
+        filters: dict[str, object] | None = None,
+        *,
+        page: int = 1,
+        size: int = 50,
+        reverse: bool = False,
     ) -> AsyncPage[WorkspaceResponse, str]:
         """Get all workspace IDs asynchronously."""
+        query: dict[str, Any] = {"page": page, "size": size}
+        if reverse:
+            query["reverse"] = "true"
+
         data = await self._honcho._async_http_client.post(
             routes.workspaces_list(),
             body={"filters": filters} if filters else None,
+            query=query,
         )
 
         def transform(workspace: WorkspaceResponse) -> str:
+            """Convert a workspace API response into its workspace ID."""
             return workspace.id
 
-        async def fetch_next(page: int) -> AsyncPage[WorkspaceResponse, str]:
+        async def fetch_next(next_page: int) -> AsyncPage[WorkspaceResponse, str]:
+            """Fetch the next page while preserving filters and ordering."""
+            next_query: dict[str, Any] = {"page": next_page, "size": size}
+            if reverse:
+                next_query["reverse"] = "true"
             next_data = await self._honcho._async_http_client.post(
                 routes.workspaces_list(),
                 body={"filters": filters} if filters else None,
-                query={"page": page},
+                query=next_query,
             )
             return AsyncPage(next_data, WorkspaceResponse, transform, fetch_next)
 
@@ -320,6 +592,89 @@ class HonchoAio(AsyncMetadataConfigMixin):
     async def delete_workspace(self, workspace_id: str) -> None:
         """Delete a workspace asynchronously."""
         await self._honcho._async_http_client.delete(routes.workspace(workspace_id))
+
+    @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
+    async def chat(
+        self,
+        query: str = Field(..., min_length=1, description="The natural language query"),
+        *,
+        session: str | SessionBase | None = None,
+        reasoning_level: Literal["minimal", "low", "medium", "high", "max"]
+        | None = None,
+        response_format: type[BaseModel] | dict[str, Any] | None = None,
+        scope: str | list[str] | None = None,
+        include_evidence: bool = False,
+    ) -> ChatResponse[Any] | BaseModel | str | None:
+        """Query the entire workspace asynchronously (see Honcho.chat)."""
+        await self._honcho._ensure_workspace_async()
+        resolved_session_id = resolve_id(session)
+        body: dict[str, Any] = {"query": query, "stream": False}
+        if resolved_session_id:
+            body["session_id"] = resolved_session_id
+        if reasoning_level:
+            body["reasoning_level"] = reasoning_level
+        if scope is not None:
+            body["scope"] = scope
+        response_format_schema = serialize_response_format(response_format)
+        if response_format_schema is not None:
+            body["response_format"] = response_format_schema
+        if include_evidence:
+            body["include_evidence"] = True
+
+        data = await self._honcho._async_http_client.post(
+            routes.workspace_chat(self._honcho.workspace_id),
+            body=body,
+        )
+        return parse_chat_response(data, response_format, include_evidence)
+
+    @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
+    async def chat_stream(
+        self,
+        query: str = Field(..., min_length=1, description="The natural language query"),
+        *,
+        session: str | SessionBase | None = None,
+        reasoning_level: Literal["minimal", "low", "medium", "high", "max"]
+        | None = None,
+        response_format: type[BaseModel] | dict[str, Any] | None = None,
+        scope: str | list[str] | None = None,
+        include_evidence: bool = False,
+    ) -> AsyncDialecticStreamResponse:
+        """Streaming variant of :meth:`chat` (async).
+
+        With include_evidence, the returned stream's `evidence` is populated
+        once it has been fully consumed.
+        """
+        await self._honcho._ensure_workspace_async()
+        resolved_session_id = resolve_id(session)
+        body: dict[str, Any] = {"query": query, "stream": True}
+        if resolved_session_id:
+            body["session_id"] = resolved_session_id
+        if reasoning_level:
+            body["reasoning_level"] = reasoning_level
+        if scope is not None:
+            body["scope"] = scope
+        response_format_schema = serialize_response_format(response_format)
+        if response_format_schema is not None:
+            body["response_format"] = response_format_schema
+        if include_evidence:
+            body["include_evidence"] = True
+
+        # The parser holds the evidence that arrives on the final event, so it
+        # has to outlive the generator that drains the stream.
+        parser = SSEStreamParser()
+
+        async def stream_response() -> AsyncGenerator[str, None]:
+            async for chunk in parse_sse_astream(
+                self._honcho._async_http_client.stream(
+                    "POST",
+                    routes.workspace_chat(self._honcho.workspace_id),
+                    body=body,
+                ),
+                parser=parser,
+            ):
+                yield chunk
+
+        return AsyncDialecticStreamResponse(stream_response(), lambda: parser.evidence)
 
     @validate_call
     async def search(
@@ -331,12 +686,27 @@ class HonchoAio(AsyncMetadataConfigMixin):
         limit: int = Field(
             default=10, ge=1, le=100, description="Number of results to return"
         ),
+        *,
+        scope: str | ScopeBase | None = None,
     ) -> list[Message]:
-        """Search for messages in the current workspace asynchronously."""
+        """Search for messages in the current workspace asynchronously.
+
+        Args:
+            query: The search query to use
+            filters: Filters to scope the search.
+            limit: Number of results to return (1-100, default: 10)
+            scope: Optional scope (ID or Scope object) restricting the search to
+                that scope's member sessions. Mutually exclusive with a
+                ``session_id`` filter. A scope with no member sessions matches
+                nothing rather than everything.
+        """
         await self._honcho._ensure_workspace_async()
+        body: dict[str, Any] = {"query": query, "filters": filters, "limit": limit}
+        if scope is not None:
+            body["scope"] = validate_scope_id(resolve_id(scope))
         data = await self._honcho._async_http_client.post(
             routes.workspace_search(self._honcho.workspace_id),
-            body={"query": query, "filters": filters, "limit": limit},
+            body=body,
         )
         return [
             Message.from_api_response(MessageResponse.model_validate(item))
@@ -368,6 +738,200 @@ class HonchoAio(AsyncMetadataConfigMixin):
             query=query if query else None,
         )
         return QueueStatusResponse.model_validate(data)
+
+    async def ingest(
+        self,
+        records: Iterable[IngestRecord | Mapping[str, Any]],
+        *,
+        derive: Literal["now", "later"] = "now",
+    ) -> IngestResponse:
+        """Ingest source records into this auto workspace asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest`.
+        """
+        if self._honcho._auto:
+            await self._honcho._ensure_workspace_async()
+        results: list[IngestRecordResult] = []
+        for offset, batch in ingest_batches(records):
+            data = await self._honcho._async_http_client.post(
+                routes.workspace_ingest(self._honcho.workspace_id),
+                body={"derive": derive, "records": batch},
+            )
+            results.extend(offset_results(data, offset))
+        return IngestResponse(records=results)
+
+    async def ingest_derive(self) -> IngestDeriveResponse:
+        """Derive the records ingested with ``derive="later"`` asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_derive`.
+        """
+        released = 0
+        while True:
+            step = IngestDeriveResponse.model_validate(
+                await self._honcho._async_http_client.post(
+                    routes.workspace_ingest_derive(self._honcho.workspace_id)
+                )
+            )
+            released += step.pending
+            if step.remaining == 0 or step.pending == 0:
+                return IngestDeriveResponse(pending=released, remaining=step.remaining)
+
+    async def ingest_link(self, peers: Sequence[str | PeerBase]) -> IngestLinkResponse:
+        """Link imported people into one, asynchronously. See `Honcho.ingest_link`.
+
+        Experimental: ingest may change or stop working without notice.
+        """
+        return IngestLinkResponse.model_validate(
+            await self._honcho._async_http_client.post(
+                routes.workspace_ingest_link(self._honcho.workspace_id),
+                body={"peers": [resolve_id(p) for p in peers]},
+            )
+        )
+
+    async def ingest_unlink(
+        self,
+        peer: str | PeerBase,
+        *,
+        source: str,
+        source_instance: str,
+        account_id: str,
+    ) -> IngestUnlinkResponse:
+        """Take a linked account back out, asynchronously. See `Honcho.ingest_unlink`.
+
+        Experimental: ingest may change or stop working without notice.
+        """
+        return IngestUnlinkResponse.model_validate(
+            await self._honcho._async_http_client.post(
+                routes.workspace_ingest_unlink(self._honcho.workspace_id),
+                body={
+                    "peer": resolve_id(peer),
+                    "account": {
+                        "source": source,
+                        "source_instance": source_instance,
+                        "id": account_id,
+                    },
+                },
+            )
+        )
+
+    async def ingest_reset(self) -> IngestResetResponse:
+        """Delete the imported sessions, asynchronously. See `Honcho.ingest_reset`.
+
+        Experimental: ingest may change or stop working without notice.
+        """
+        return IngestResetResponse.model_validate(
+            await self._honcho._async_http_client.post(
+                routes.workspace_ingest_reset(self._honcho.workspace_id)
+            )
+        )
+
+    async def ingest_status(self) -> IngestStatusResponse:
+        """What this workspace's imports produced, asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_status`.
+        """
+        return IngestStatusResponse.model_validate(
+            await self._honcho._async_http_client.get(
+                routes.workspace_ingest_status(self._honcho.workspace_id)
+            )
+        )
+
+    async def ingest_people(
+        self, *, page: int = 1, size: int = 50
+    ) -> AsyncPage[IngestPerson, IngestPerson]:
+        """The peers created for imported accounts, asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_people`.
+        """
+
+        async def fetch(next_page: int) -> dict[str, Any]:
+            return await self._honcho._async_http_client.get(
+                routes.workspace_ingest_people(self._honcho.workspace_id),
+                query={"page": next_page, "size": size},
+            )
+
+        async def fetch_next(next_page: int) -> AsyncPage[IngestPerson, IngestPerson]:
+            return AsyncPage(await fetch(next_page), IngestPerson, None, fetch_next)
+
+        return AsyncPage(await fetch(page), IngestPerson, None, fetch_next)
+
+    async def ingest_sessions(
+        self, *, page: int = 1, size: int = 50
+    ) -> AsyncPage[IngestSession, IngestSession]:
+        """The sessions created for imported containers, asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_sessions`.
+        """
+
+        async def fetch(next_page: int) -> dict[str, Any]:
+            return await self._honcho._async_http_client.get(
+                routes.workspace_ingest_sessions(self._honcho.workspace_id),
+                query={"page": next_page, "size": size},
+            )
+
+        async def fetch_next(
+            next_page: int,
+        ) -> AsyncPage[IngestSession, IngestSession]:
+            return AsyncPage(await fetch(next_page), IngestSession, None, fetch_next)
+
+        return AsyncPage(await fetch(page), IngestSession, None, fetch_next)
+
+    @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
+    async def dreams(
+        self,
+        observed: str | PeerBase | None = None,
+        observer: str | PeerBase | None = None,
+        *,
+        filters: dict[str, object] | None = None,
+        page: int = 1,
+        size: int = 50,
+    ) -> AsyncPage[DreamRunResponse, DreamRunResponse]:
+        """List dream runs in the workspace, newest first, asynchronously."""
+        await self._honcho._ensure_workspace_async()
+        body: dict[str, Any] = {}
+        if observed is not None:
+            body["observed_id"] = resolve_id(observed)
+        if observer is not None:
+            body["observer_id"] = resolve_id(observer)
+        if filters:
+            body["filters"] = filters
+
+        async def fetch(next_page: int) -> dict[str, Any]:
+            return await self._honcho._async_http_client.post(
+                routes.dreams_list(self._honcho.workspace_id),
+                body=body or None,
+                query={"page": next_page, "size": size},
+            )
+
+        async def fetch_next(
+            next_page: int,
+        ) -> AsyncPage[DreamRunResponse, DreamRunResponse]:
+            return AsyncPage(await fetch(next_page), DreamRunResponse, None, fetch_next)
+
+        return AsyncPage(await fetch(page), DreamRunResponse, None, fetch_next)
+
+    async def get_dream(self, run_id: str) -> DreamRunDetailResponse:
+        """Get one dream run with every change it committed, asynchronously."""
+        await self._honcho._ensure_workspace_async()
+        data = await self._honcho._async_http_client.get(
+            routes.dream(self._honcho.workspace_id, run_id)
+        )
+        return DreamRunDetailResponse.model_validate(data)
+
+    @property
+    def conclusions(self) -> "WorkspaceConclusionsAio":
+        """Workspace-wide conclusions (no observer/observed pair implied)."""
+        return self._honcho.conclusions.aio
 
     @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
     async def schedule_dream(
@@ -457,6 +1021,22 @@ class PeerAio(AsyncMetadataConfigMixin):
             return {}
         return self._peer._configuration.model_dump(exclude_none=True)
 
+    def _apply_peer_response(self, peer: PeerResponse) -> None:
+        self._peer._metadata = peer.metadata or {}
+        self._peer._configuration = peer.configuration
+        self._peer._created_at = peer.created_at
+        self._peer._uid = peer.uid
+
+    async def get_metadata(self) -> dict[str, object]:
+        """Get metadata from the server asynchronously."""
+        await self._peer._honcho._ensure_workspace_async()
+        data = await self._get_async_http_client().post(
+            self._get_fetch_route(), body=self._get_fetch_body()
+        )
+        peer = PeerResponse.model_validate(data)
+        self._apply_peer_response(peer)
+        return self._peer._metadata or {}
+
     async def get_configuration(self) -> PeerConfig:  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get configuration from the server asynchronously."""
         await self._peer._honcho._ensure_workspace_async()
@@ -464,9 +1044,17 @@ class PeerAio(AsyncMetadataConfigMixin):
             self._get_fetch_route(), body=self._get_fetch_body()
         )
         peer = PeerResponse.model_validate(data)
-        self._peer._metadata = peer.metadata or {}
-        self._peer._configuration = peer.configuration
-        return self._peer._configuration
+        self._apply_peer_response(peer)
+        return self._peer._configuration or PeerConfig()
+
+    async def refresh(self) -> None:
+        """Refresh cached metadata, configuration, and created_at asynchronously."""
+        await self._peer._honcho._ensure_workspace_async()
+        data = await self._get_async_http_client().post(
+            self._get_fetch_route(), body=self._get_fetch_body()
+        )
+        peer = PeerResponse.model_validate(data)
+        self._apply_peer_response(peer)
 
     async def set_configuration(self, configuration: PeerConfig) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
         """Set configuration on the server asynchronously."""
@@ -476,6 +1064,70 @@ class PeerAio(AsyncMetadataConfigMixin):
         )
         self._peer._configuration = configuration
 
+    @overload
+    async def chat(
+        self,
+        query: str,
+        *,
+        target: str | PeerBase | None = None,
+        session: str | SessionBase | None = None,
+        scope: str | ScopeBase | Sequence[str | ScopeBase] | None = None,
+        sessions: Sequence[str | SessionBase] | None = None,
+        reasoning_level: Literal["minimal", "low", "medium", "high", "max"]
+        | None = None,
+        response_format: type[TResponseFormat],
+        include_evidence: Literal[False] = False,
+        timeout: float | None = None,
+    ) -> TResponseFormat | None: ...
+
+    @overload
+    async def chat(
+        self,
+        query: str,
+        *,
+        target: str | PeerBase | None = None,
+        session: str | SessionBase | None = None,
+        scope: str | ScopeBase | Sequence[str | ScopeBase] | None = None,
+        sessions: Sequence[str | SessionBase] | None = None,
+        reasoning_level: Literal["minimal", "low", "medium", "high", "max"]
+        | None = None,
+        response_format: type[TResponseFormat],
+        include_evidence: Literal[True],
+        timeout: float | None = None,
+    ) -> ChatResponse[TResponseFormat]: ...
+
+    @overload
+    async def chat(
+        self,
+        query: str,
+        *,
+        target: str | PeerBase | None = None,
+        session: str | SessionBase | None = None,
+        scope: str | ScopeBase | Sequence[str | ScopeBase] | None = None,
+        sessions: Sequence[str | SessionBase] | None = None,
+        reasoning_level: Literal["minimal", "low", "medium", "high", "max"]
+        | None = None,
+        response_format: dict[str, Any] | None = None,
+        include_evidence: Literal[True],
+        timeout: float | None = None,
+    ) -> ChatResponse[str]: ...
+
+    @overload
+    async def chat(
+        self,
+        query: str,
+        *,
+        target: str | PeerBase | None = None,
+        session: str | SessionBase | None = None,
+        scope: str | ScopeBase | Sequence[str | ScopeBase] | None = None,
+        sessions: Sequence[str | SessionBase] | None = None,
+        reasoning_level: Literal["minimal", "low", "medium", "high", "max"]
+        | None = None,
+        response_format: dict[str, Any] | None = None,
+        include_evidence: Literal[False] = False,
+        timeout: float | None = None,
+    ) -> str | None: ...
+
     @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
     async def chat(
         self,
@@ -483,30 +1135,53 @@ class PeerAio(AsyncMetadataConfigMixin):
         *,
         target: str | PeerBase | None = None,
         session: str | SessionBase | None = None,
+        scope: str | ScopeBase | Sequence[str | ScopeBase] | None = None,
+        sessions: Sequence[str | SessionBase] | None = None,
         reasoning_level: Literal["minimal", "low", "medium", "high", "max"]
         | None = None,
-    ) -> str | None:
-        """Query the peer's representation asynchronously."""
+        response_format: type[BaseModel] | dict[str, Any] | None = None,
+        include_evidence: bool = False,
+        timeout: float | None = Field(
+            None, gt=0, description="Timeout in seconds for this chat request"
+        ),
+    ) -> ChatResponse[Any] | BaseModel | str | None:
+        """Query the peer's representation asynchronously.
+
+        See Peer.chat for parameter details. When response_format is a Pydantic
+        model class, the answer is parsed into an instance of it; when it is a
+        JSON Schema dict, the answer is a JSON string. With include_evidence,
+        the answer comes back in a ChatResponse alongside what the dialectic
+        read to produce it. When timeout is omitted, the Honcho client's
+        configured timeout is used; retries can extend total elapsed time.
+        """
         await self._peer._honcho._ensure_workspace_async()
         target_id = resolve_id(target)
         resolved_session_id = resolve_id(session)
 
         body: dict[str, Any] = {"query": query, "stream": False}
+        body.update(
+            scope_recall_fields(
+                scope=scope, sessions=sessions, session_id=resolved_session_id
+            )
+        )
         if target_id:
             body["target"] = target_id
         if resolved_session_id:
             body["session_id"] = resolved_session_id
         if reasoning_level:
             body["reasoning_level"] = reasoning_level
+        response_format_schema = serialize_response_format(response_format)
+        if response_format_schema is not None:
+            body["response_format"] = response_format_schema
+        if include_evidence:
+            body["include_evidence"] = True
 
         data = await self._peer._honcho._async_http_client.post(
             routes.peer_chat(self._peer.workspace_id, self._peer.id),
             body=body,
+            timeout=timeout,
         )
-        content = data.get("content")
-        if not content:
-            return None
-        return content
+        return parse_chat_response(data, response_format, include_evidence)
 
     @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
     async def chat_stream(
@@ -515,21 +1190,45 @@ class PeerAio(AsyncMetadataConfigMixin):
         *,
         target: str | PeerBase | None = None,
         session: str | SessionBase | None = None,
+        scope: str | ScopeBase | Sequence[str | ScopeBase] | None = None,
+        sessions: Sequence[str | SessionBase] | None = None,
         reasoning_level: Literal["minimal", "low", "medium", "high", "max"]
         | None = None,
+        response_format: type[BaseModel] | dict[str, Any] | None = None,
+        include_evidence: bool = False,
     ) -> AsyncDialecticStreamResponse:
-        """Query the peer's representation with streaming asynchronously."""
+        """Query the peer's representation with streaming asynchronously.
+
+        See Peer.chat_stream for parameter details. With response_format set,
+        chunks stay raw text that accumulates to a JSON string; parse it after
+        the stream completes. With include_evidence, the returned stream's
+        `evidence` is populated once it has been fully consumed.
+        """
         await self._peer._honcho._ensure_workspace_async()
         target_id = resolve_id(target)
         resolved_session_id = resolve_id(session)
 
         body: dict[str, Any] = {"query": query, "stream": True}
+        body.update(
+            scope_recall_fields(
+                scope=scope, sessions=sessions, session_id=resolved_session_id
+            )
+        )
         if target_id:
             body["target"] = target_id
         if resolved_session_id:
             body["session_id"] = resolved_session_id
         if reasoning_level:
             body["reasoning_level"] = reasoning_level
+        response_format_schema = serialize_response_format(response_format)
+        if response_format_schema is not None:
+            body["response_format"] = response_format_schema
+        if include_evidence:
+            body["include_evidence"] = True
+
+        # The parser holds the evidence that arrives on the final event, so it
+        # has to outlive the generator that drains the stream.
+        parser = SSEStreamParser()
 
         async def stream_response() -> AsyncGenerator[str, None]:
             async for content in parse_sse_astream(
@@ -537,30 +1236,53 @@ class PeerAio(AsyncMetadataConfigMixin):
                     "POST",
                     routes.peer_chat(self._peer.workspace_id, self._peer.id),
                     body=body,
-                )
+                ),
+                parser=parser,
             ):
                 yield content
 
-        return AsyncDialecticStreamResponse(stream_response())
+        return AsyncDialecticStreamResponse(stream_response(), lambda: parser.evidence)
 
     async def sessions(
-        self, filters: dict[str, object] | None = None
+        self,
+        filters: dict[str, object] | None = None,
+        *,
+        page: int = 1,
+        size: int = 50,
+        reverse: bool = False,
     ) -> AsyncPage[SessionResponse, Session]:
         """Get all sessions this peer is a member of asynchronously."""
         await self._peer._honcho._ensure_workspace_async()
+        query: dict[str, Any] = {"page": page, "size": size}
+        if reverse:
+            query["reverse"] = "true"
         data = await self._peer._honcho._async_http_client.post(
             routes.peer_sessions_list(self._peer.workspace_id, self._peer.id),
             body={"filters": filters} if filters else None,
+            query=query,
         )
 
         def transform(session: SessionResponse) -> Session:
-            return Session(session.id, self._peer._honcho)
+            return Session(
+                session.id,
+                self._peer._honcho,
+                metadata=session.metadata,
+                configuration=SessionConfiguration.model_validate(
+                    session.configuration.model_dump()
+                ),
+                created_at=session.created_at,
+                uid=session.uid,
+                is_active=session.is_active,
+            )
 
-        async def fetch_next(page: int) -> AsyncPage[SessionResponse, Session]:
+        async def fetch_next(next_page: int) -> AsyncPage[SessionResponse, Session]:
+            next_query: dict[str, Any] = {"page": next_page, "size": size}
+            if reverse:
+                next_query["reverse"] = "true"
             next_data = await self._peer._honcho._async_http_client.post(
                 routes.peer_sessions_list(self._peer.workspace_id, self._peer.id),
                 body={"filters": filters} if filters else None,
-                query={"page": page},
+                query=next_query,
             )
             return AsyncPage(next_data, SessionResponse, transform, fetch_next)
 
@@ -660,13 +1382,22 @@ class PeerAio(AsyncMetadataConfigMixin):
         search_max_distance: float | None = Field(None, ge=0.0, le=1.0),
         include_most_frequent: bool | None = None,
         max_conclusions: int | None = Field(None, ge=1, le=100),
+        *,
+        scope: str | ScopeBase | Sequence[str | ScopeBase] | None = None,
+        sessions: Sequence[str | SessionBase] | None = None,
     ) -> str:
-        """Get a subset of the representation of the peer asynchronously."""
+        """Get a subset of the representation of the peer asynchronously.
+
+        See Peer.representation for parameter details, including the depth caveat
+        on ``sessions``.
+        """
         await self._peer._honcho._ensure_workspace_async()
         session_id = resolve_id(session)
         target_id = resolve_id(target)
 
-        body: dict[str, Any] = {}
+        body: dict[str, Any] = scope_recall_fields(
+            scope=scope, sessions=sessions, session_id=session_id
+        )
         if session_id:
             body["session_id"] = session_id
         if target_id:
@@ -777,6 +1508,25 @@ class SessionAio(AsyncMetadataConfigMixin):
             return {}
         return self._session._configuration.model_dump(exclude_none=True)
 
+    def _apply_session_response(self, session: SessionResponse) -> None:
+        self._session._metadata = session.metadata or {}
+        self._session._configuration = SessionConfiguration.model_validate(
+            session.configuration.model_dump()
+        )
+        self._session._created_at = session.created_at
+        self._session._uid = session.uid
+        self._session._is_active = session.is_active
+
+    async def get_metadata(self) -> dict[str, object]:
+        """Get metadata from the server asynchronously."""
+        await self._session._honcho._ensure_workspace_async()
+        data = await self._get_async_http_client().post(
+            self._get_fetch_route(), body=self._get_fetch_body()
+        )
+        session = SessionResponse.model_validate(data)
+        self._apply_session_response(session)
+        return self._get_metadata()
+
     async def get_configuration(self) -> SessionConfiguration:  # pyright: ignore[reportIncompatibleMethodOverride]
         """Get configuration from the server asynchronously."""
         await self._session._honcho._ensure_workspace_async()
@@ -784,9 +1534,17 @@ class SessionAio(AsyncMetadataConfigMixin):
             self._get_fetch_route(), body=self._get_fetch_body()
         )
         session = SessionResponse.model_validate(data)
-        self._session._metadata = session.metadata or {}
-        self._session._configuration = session.configuration
-        return self._session._configuration
+        self._apply_session_response(session)
+        return self._session._configuration or SessionConfiguration()
+
+    async def refresh(self) -> None:
+        """Refresh cached metadata, configuration, and session status asynchronously."""
+        await self._session._honcho._ensure_workspace_async()
+        data = await self._get_async_http_client().post(
+            self._get_fetch_route(), body=self._get_fetch_body()
+        )
+        session = SessionResponse.model_validate(data)
+        self._apply_session_response(session)
 
     async def set_configuration(self, configuration: SessionConfiguration) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
         """Set configuration on the server asynchronously."""
@@ -855,8 +1613,8 @@ class SessionAio(AsyncMetadataConfigMixin):
 
         peers_data: list[Any] = data.get("items", [])
         return [
-            Peer(PeerResponse.model_validate(peer).id, self._session._honcho)
-            for peer in peers_data
+            Peer(p.id, self._session._honcho, uid=p.uid)
+            for p in (PeerResponse.model_validate(peer) for peer in peers_data)
         ]
 
     async def get_peer_configuration(self, peer: str | PeerBase) -> SessionPeerConfig:
@@ -884,6 +1642,8 @@ class SessionAio(AsyncMetadataConfigMixin):
             body["observe_others"] = configuration.observe_others
         if configuration.observe_me is not None:
             body["observe_me"] = configuration.observe_me
+        if configuration.joined_at is not None:
+            body["joined_at"] = configuration.joined_at.isoformat()
 
         await self._session._honcho._async_http_client.put(
             routes.session_peer_config(
@@ -921,22 +1681,32 @@ class SessionAio(AsyncMetadataConfigMixin):
         self,
         *,
         filters: dict[str, object] | None = None,
+        page: int = 1,
+        size: int = 50,
+        reverse: bool = False,
     ) -> AsyncPage[MessageResponse, Message]:
         """Get messages from this session asynchronously."""
         await self._session._honcho._ensure_workspace_async()
+        query: dict[str, Any] = {"page": page, "size": size}
+        if reverse:
+            query["reverse"] = "true"
         data = await self._session._honcho._async_http_client.post(
             routes.messages_list(self._session.workspace_id, self._session.id),
             body={"filters": filters} if filters else None,
+            query=query,
         )
 
         def transform(response: MessageResponse) -> Message:
             return Message.from_api_response(response)
 
-        async def fetch_next(page: int) -> AsyncPage[MessageResponse, Message]:
+        async def fetch_next(next_page: int) -> AsyncPage[MessageResponse, Message]:
+            next_query: dict[str, Any] = {"page": next_page, "size": size}
+            if reverse:
+                next_query["reverse"] = "true"
             next_data = await self._session._honcho._async_http_client.post(
                 routes.messages_list(self._session.workspace_id, self._session.id),
                 body={"filters": filters} if filters else None,
-                query={"page": page},
+                query=next_query,
             )
             return AsyncPage(next_data, MessageResponse, transform, fetch_next)
 
@@ -966,6 +1736,9 @@ class SessionAio(AsyncMetadataConfigMixin):
             self._session._honcho,
             metadata=cloned.metadata,
             configuration=cloned.configuration,
+            created_at=cloned.created_at,
+            uid=cloned.uid,
+            is_active=cloned.is_active,
         )
 
     @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
@@ -987,6 +1760,14 @@ class SessionAio(AsyncMetadataConfigMixin):
         peer_perspective: str | None = Field(
             None,
             description="A peer ID to get context from the perspective of.",
+        ),
+        scope: str | ScopeBase | None = Field(
+            None,
+            description="A scope to use as the perspective source instead of a peer.",
+        ),
+        sessions: Sequence[str | SessionBase] | None = Field(
+            None,
+            description="An allowlist of sessions confining `peer_target`'s representation to that set. This session must be one of them.",
         ),
         limit_to_session: bool = Field(
             False,
@@ -1015,7 +1796,11 @@ class SessionAio(AsyncMetadataConfigMixin):
             description="Maximum number of conclusions to include in the representation.",
         ),
     ) -> SessionContext:
-        """Get optimized context for this session asynchronously."""
+        """Get optimized context for this session asynchronously.
+
+        See Session.context for parameter details, including the depth caveat on
+        ``sessions``.
+        """
         await self._session._honcho._ensure_workspace_async()
         if peer_target is None and peer_perspective is not None:
             raise ValueError(
@@ -1034,6 +1819,13 @@ class SessionAio(AsyncMetadataConfigMixin):
         query: dict[str, Any] = {
             "summary": summary,
             "limit_to_session": limit_to_session,
+            **scope_context_fields(
+                scope=scope,
+                sessions=sessions,
+                peer_target=peer_target,
+                peer_perspective=peer_perspective,
+                limit_to_session=limit_to_session,
+            ),
         }
         if tokens is not None:
             query["tokens"] = tokens
@@ -1248,6 +2040,21 @@ class SessionAio(AsyncMetadataConfigMixin):
         )
         return QueueStatusResponse.model_validate(data)
 
+    async def get_message(self, message_id: str) -> Message:
+        """Get a single message by ID from this session asynchronously.
+
+        Args:
+            message_id: The ID of the message to retrieve
+
+        Returns:
+            The Message object
+        """
+        await self._session._honcho._ensure_workspace_async()
+        data = await self._session._honcho._async_http_client.get(
+            routes.message(self._session.workspace_id, self._session.id, message_id)
+        )
+        return Message.from_api_response(MessageResponse.model_validate(data))
+
     @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
     async def update_message(
         self,
@@ -1269,68 +2076,175 @@ class SessionAio(AsyncMetadataConfigMixin):
         return Message.from_api_response(MessageResponse.model_validate(data))
 
 
-class ConclusionScopeAio:
+async def _aget_conclusion(honcho: "Honcho", conclusion_id: str) -> Conclusion:
+    await honcho._ensure_workspace_async()
+    data = await honcho._async_http_client.get(
+        routes.conclusion(honcho.workspace_id, conclusion_id)
+    )
+    return Conclusion.from_api_response(ConclusionResponse.model_validate(data))
+
+
+async def _aget_many_conclusions(
+    honcho: "Honcho",
+    conclusion_ids: list[str],
+    extra_filters: dict[str, Any] | None = None,
+) -> list[Conclusion]:
+    if not conclusion_ids:
+        return []
+    await honcho._ensure_workspace_async()
+    conclusions: list[Conclusion] = []
+    for start in range(0, len(conclusion_ids), _LIST_PAGE_CAP):
+        chunk = conclusion_ids[start : start + _LIST_PAGE_CAP]
+        filters: dict[str, Any] = {"id": {"in": chunk}, **(extra_filters or {})}
+        data = await honcho._async_http_client.post(
+            routes.conclusions_list(honcho.workspace_id),
+            body={"filters": filters},
+            query={"page": 1, "size": len(chunk)},
+        )
+        conclusions.extend(
+            Conclusion.from_api_response(ConclusionResponse.model_validate(item))
+            for item in data.get("items", [])
+        )
+    return conclusions
+
+
+async def _alist_conclusions(
+    honcho: "Honcho",
+    filters: dict[str, Any] | None,
+    *,
+    page: int,
+    size: int,
+    reverse: bool,
+) -> AsyncPage[ConclusionResponse, Conclusion]:
+    await honcho._ensure_workspace_async()
+    body: dict[str, Any] | None = {"filters": filters} if filters else None
+    query: dict[str, Any] = {"page": page, "size": size}
+    if reverse:
+        query["reverse"] = "true"
+    data = await honcho._async_http_client.post(
+        routes.conclusions_list(honcho.workspace_id),
+        body=body,
+        query=query,
+    )
+
+    def transform(response: ConclusionResponse) -> Conclusion:
+        return Conclusion.from_api_response(response)
+
+    async def fetch_next(
+        next_page: int,
+    ) -> AsyncPage[ConclusionResponse, Conclusion]:
+        next_query: dict[str, Any] = {"page": next_page, "size": size}
+        if reverse:
+            next_query["reverse"] = "true"
+        next_data = await honcho._async_http_client.post(
+            routes.conclusions_list(honcho.workspace_id),
+            body=body,
+            query=next_query,
+        )
+        return AsyncPage(next_data, ConclusionResponse, transform, fetch_next)
+
+    return AsyncPage(data, ConclusionResponse, transform, fetch_next)
+
+
+class WorkspaceConclusionsAio:
+    """Async view of workspace-wide conclusions. Access via ``honcho.aio.conclusions``."""
+
+    __slots__: ClassVar[tuple[str, ...]] = ("_workspace",)
+    _workspace: "WorkspaceConclusions"
+
+    def __init__(self, workspace: "WorkspaceConclusions") -> None:
+        self._workspace = workspace
+
+    async def list(
+        self,
+        page: int = 1,
+        size: int = 50,
+        *,
+        filters: dict[str, Any] | None = None,
+        reverse: bool = False,
+    ) -> AsyncPage[ConclusionResponse, Conclusion]:
+        """List conclusions in this workspace asynchronously."""
+        return await _alist_conclusions(
+            self._workspace._honcho, filters, page=page, size=size, reverse=reverse
+        )
+
+    async def get(self, conclusion_id: str) -> Conclusion:
+        """Get a single conclusion by ID, anywhere in the workspace."""
+        return await _aget_conclusion(self._workspace._honcho, conclusion_id)
+
+    async def get_many(self, conclusion_ids: list[str]) -> list[Conclusion]:
+        """Get multiple conclusions by ID. Missing IDs are omitted."""
+        return await _aget_many_conclusions(self._workspace._honcho, conclusion_ids)
+
+
+class ConclusionsViewAio:
     """
-    Async view of a ConclusionScope.
+    Async view of a ConclusionsView.
 
-    Access via `scope.aio`. Provides async versions of all ConclusionScope methods.
-    Shares state with the parent ConclusionScope instance.
+    Access via `view.aio`. Provides async versions of all ConclusionsView methods.
+    Shares state with the parent ConclusionsView instance.
     """
 
-    __slots__: ClassVar[tuple[str, ...]] = ("_scope",)
-    _scope: "ConclusionScope"
+    __slots__: ClassVar[tuple[str, ...]] = ("_view",)
+    _view: "ConclusionsView"
 
-    def __init__(self, scope: "ConclusionScope") -> None:
-        self._scope = scope
+    def __init__(self, view: "ConclusionsView") -> None:
+        self._view = view
 
     async def list(
         self,
         page: int = 1,
         size: int = 50,
         session: str | SessionBase | None = None,
+        *,
+        filters: dict[str, Any] | None = None,
+        reverse: bool = False,
     ) -> AsyncPage[ConclusionResponse, Conclusion]:
-        """List conclusions in this scope asynchronously."""
-        await self._scope._honcho._ensure_workspace_async()
-        resolved_session_id = resolve_id(session)
-        filters: dict[str, Any] = {
-            "observer_id": self._scope.observer,
-            "observed_id": self._scope.observed,
-        }
-        if resolved_session_id:
-            filters["session_id"] = resolved_session_id
+        """List conclusions in this scope asynchronously.
 
-        data = await self._scope._honcho._async_http_client.post(
-            routes.conclusions_list(self._scope.workspace_id),
-            body={"filters": filters},
-            query={"page": page, "size": size},
+        Pass ``filters`` to add criteria merged with this scope's
+        observer/observed (and session, if given) — e.g.
+        ``{"level": "explicit"}`` to get only conclusions extracted directly
+        from messages (i.e. not derived during dreaming). See
+        https://honcho.dev/docs/v3/documentation/features/advanced/using-filters
+        """
+        _reject_reserved_filter_keys(
+            filters, _VIEW_RESERVED + ("session", "session_id")
         )
-
-        def transform(response: ConclusionResponse) -> Conclusion:
-            return Conclusion.from_api_response(response)
-
-        async def fetch_next(
-            page: int,
-        ) -> AsyncPage[ConclusionResponse, Conclusion]:
-            next_data = await self._scope._honcho._async_http_client.post(
-                routes.conclusions_list(self._scope.workspace_id),
-                body={"filters": filters},
-                query={"page": page, "size": size},
-            )
-            return AsyncPage(next_data, ConclusionResponse, transform, fetch_next)
-
-        return AsyncPage(data, ConclusionResponse, transform, fetch_next)
+        resolved_session_id = resolve_id(session)
+        filters = {
+            "observer_id": self._view.observer,
+            "observed_id": self._view.observed,
+            **({"session_id": resolved_session_id} if resolved_session_id else {}),
+            **(filters or {}),
+        }
+        return await _alist_conclusions(
+            self._view._honcho, filters, page=page, size=size, reverse=reverse
+        )
 
     async def query(
         self,
         query: str,
         top_k: int = 10,
         distance: float | None = None,
+        *,
+        filters: dict[str, Any] | None = None,
     ) -> list[Conclusion]:
-        """Semantic search for conclusions asynchronously."""
-        await self._scope._honcho._ensure_workspace_async()
-        filters: dict[str, Any] = {
-            "observer_id": self._scope.observer,
-            "observed_id": self._scope.observed,
+        """Semantic search for conclusions asynchronously.
+
+        Args:
+            query: The search query string
+            top_k: Maximum number of results to return
+            distance: Maximum cosine distance threshold (0.0-1.0)
+            filters: Optional dictionary of additional filter criteria, merged
+                with this scope's observer/observed (e.g. ``{"level": "deductive"}``).
+        """
+        _reject_reserved_filter_keys(filters, _VIEW_RESERVED)
+        await self._view._honcho._ensure_workspace_async()
+        filters = {
+            "observer_id": self._view.observer,
+            "observed_id": self._view.observed,
+            **(filters or {}),
         }
 
         body: dict[str, Any] = {
@@ -1341,8 +2255,8 @@ class ConclusionScopeAio:
         if distance is not None:
             body["distance"] = distance
 
-        data = await self._scope._honcho._async_http_client.post(
-            routes.conclusions_query(self._scope.workspace_id),
+        data = await self._view._honcho._async_http_client.post(
+            routes.conclusions_query(self._view.workspace_id),
             body=body,
         )
         return [
@@ -1350,11 +2264,90 @@ class ConclusionScopeAio:
             for item in data
         ]
 
+    async def get(self, conclusion_id: str) -> Conclusion:
+        """Get a single conclusion by ID asynchronously.
+
+        Returns:
+            The Conclusion object, including its attribution fields
+            (`source_ids`, `source_message_ids`, `times_derived`)
+
+        Raises:
+            NotFoundError: If no conclusion with the given ID exists in this
+                observer/observed pair. Use ``honcho.aio.conclusions.get`` for a
+                workspace-wide lookup.
+        """
+        return _require_view(
+            await _aget_conclusion(self._view._honcho, conclusion_id),
+            self._view.observer,
+            self._view.observed,
+        )
+
+    async def get_many(self, conclusion_ids: list[str]) -> list[Conclusion]:
+        """Get multiple conclusions by ID in a single call asynchronously.
+
+        Useful for resolving a derived conclusion's premises: pass its
+        ``source_ids`` to fetch all of them at once instead of one
+        ``get()`` per ID.
+
+        Returns:
+            The matching Conclusion objects. IDs that don't exist are
+            omitted, so the result may be shorter than the input (order
+            is not guaranteed to match the input either).
+        """
+        return await _aget_many_conclusions(
+            self._view._honcho,
+            conclusion_ids,
+            extra_filters={
+                "observer_id": self._view.observer,
+                "observed_id": self._view.observed,
+            },
+        )
+
+    async def derived(
+        self,
+        conclusion_id: str,
+        page: int = 1,
+        size: int = 50,
+        *,
+        reverse: bool = False,
+    ) -> AsyncPage[ConclusionResponse, Conclusion]:
+        """Get the conclusions derived from the given conclusion asynchronously.
+
+        Returns the conclusions that list ``conclusion_id`` in their
+        ``source_ids``, traversing the reasoning tree upward
+        (source -> derived).
+
+        Args:
+            conclusion_id: The ID of the source conclusion
+            page: Page number to fetch. Default: 1.
+            size: Number of results per page. Default: 50.
+            reverse: If True, reverses the default newest-first ordering.
+
+        Equivalent to ``list`` with
+        ``{"source_ids": {"contains": conclusion_id}}``, restricted to this
+        observer/observed pair. An unknown ``conclusion_id`` yields an empty
+        page rather than an error.
+
+        Returns:
+            Paginated response containing Conclusion objects
+        """
+        return await _alist_conclusions(
+            self._view._honcho,
+            {
+                "source_ids": {"contains": conclusion_id},
+                "observer_id": self._view.observer,
+                "observed_id": self._view.observed,
+            },
+            page=page,
+            size=size,
+            reverse=reverse,
+        )
+
     async def delete(self, conclusion_id: str) -> None:
         """Delete a conclusion by ID asynchronously."""
-        await self._scope._honcho._ensure_workspace_async()
-        await self._scope._honcho._async_http_client.delete(
-            routes.conclusion(self._scope.workspace_id, conclusion_id)
+        await self._view._honcho._ensure_workspace_async()
+        await self._view._honcho._async_http_client.delete(
+            routes.conclusion(self._view.workspace_id, conclusion_id)
         )
 
     async def create(
@@ -1362,15 +2355,15 @@ class ConclusionScopeAio:
         conclusions: list[ConclusionCreateParams | dict[str, Any]],
     ) -> list[Conclusion]:
         """Create conclusions in this scope asynchronously."""
-        await self._scope._honcho._ensure_workspace_async()
+        await self._view._honcho._ensure_workspace_async()
 
         def build_conclusion_payload(
             item: ConclusionCreateParams | dict[str, Any],
         ) -> dict[str, Any]:
             """Build a single conclusion create payload."""
             payload: dict[str, Any] = {
-                "observer_id": self._scope.observer,
-                "observed_id": self._scope.observed,
+                "observer_id": self._view.observer,
+                "observed_id": self._view.observed,
             }
             if isinstance(item, ConclusionCreateParams):
                 payload["content"] = item.content
@@ -1386,8 +2379,8 @@ class ConclusionScopeAio:
 
         conclusion_params = [build_conclusion_payload(c) for c in conclusions]
 
-        data = await self._scope._honcho._async_http_client.post(
-            routes.conclusions(self._scope.workspace_id),
+        data = await self._view._honcho._async_http_client.post(
+            routes.conclusions(self._view.workspace_id),
             body={"conclusions": conclusion_params},
         )
         return [
@@ -1404,8 +2397,8 @@ class ConclusionScopeAio:
         max_conclusions: int | None = None,
     ) -> str:
         """Get the computed representation for this scope asynchronously."""
-        await self._scope._honcho._ensure_workspace_async()
-        body: dict[str, Any] = {"target": self._scope.observed}
+        await self._view._honcho._ensure_workspace_async()
+        body: dict[str, Any] = {"target": self._view.observed}
         if search_query is not None:
             body["search_query"] = search_query
         if search_top_k is not None:
@@ -1417,9 +2410,113 @@ class ConclusionScopeAio:
         if max_conclusions is not None:
             body["max_conclusions"] = max_conclusions
 
-        data = await self._scope._honcho._async_http_client.post(
-            routes.peer_representation(self._scope.workspace_id, self._scope.observer),
+        data = await self._view._honcho._async_http_client.post(
+            routes.peer_representation(self._view.workspace_id, self._view.observer),
             body=body,
         )
         response = RepresentationResponse.model_validate(data)
         return response.representation
+
+
+class ScopeAio:
+    """
+    Async view of a Scope.
+
+    Access via `scope.aio`. Provides async versions of all Scope methods.
+    Shares state with the parent Scope instance.
+    """
+
+    __slots__: ClassVar[tuple[str, ...]] = ("_scope",)
+    _scope: "Scope"
+
+    def __init__(self, scope: "Scope") -> None:
+        """Create an async view backed by a sync Scope."""
+        self._scope = scope
+
+    @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
+    async def add_sessions(self, sessions: Sequence[str | SessionBase]) -> None:
+        """Add sessions to this scope asynchronously.
+
+        See Scope.add_sessions for details, including the asynchronous backfill
+        that sessions with existing messages trigger.
+        """
+        session_ids = resolve_scope_membership(sessions)
+        await self._scope._honcho._ensure_workspace_async()
+        await self._scope._honcho._async_http_client.post(
+            routes.scope_sessions(self._scope.workspace_id, self._scope.id),
+            body={"session_ids": session_ids},
+        )
+
+    @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
+    async def remove_sessions(self, sessions: Sequence[str | SessionBase]) -> None:
+        """Remove sessions from this scope in one request, asynchronously.
+
+        See Scope.remove_sessions for the all-or-nothing batch semantics.
+        """
+        session_ids = resolve_scope_membership(sessions)
+        await self._scope._honcho._ensure_workspace_async()
+        await self._scope._honcho._async_http_client.post(
+            routes.scope_sessions_remove(self._scope.workspace_id, self._scope.id),
+            body={"session_ids": session_ids},
+        )
+
+    @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
+    async def remove_session(self, session: str | SessionBase) -> None:
+        """Remove a session from this scope asynchronously.
+
+        See Scope.remove_session for details on the asynchronous reconciliation.
+        """
+        await self._scope._honcho._ensure_workspace_async()
+        await self._scope._honcho._async_http_client.delete(
+            routes.scope_session(
+                self._scope.workspace_id, self._scope.id, resolve_scope_session(session)
+            )
+        )
+
+    async def sessions(
+        self,
+        page: int = 1,
+        size: int = 50,
+        *,
+        reverse: bool = False,
+    ) -> AsyncPage[SessionResponse, Session]:
+        """Get the sessions that are members of this scope asynchronously."""
+        await self._scope._honcho._ensure_workspace_async()
+
+        async def fetch(next_page: int) -> dict[str, Any]:
+            query: dict[str, Any] = {"page": next_page, "size": size}
+            if reverse:
+                query["reverse"] = "true"
+            return await self._scope._honcho._async_http_client.post(
+                routes.scope_sessions_list(self._scope.workspace_id, self._scope.id),
+                query=query,
+            )
+
+        def transform(response: SessionResponse) -> Session:
+            return Session(
+                response.id,
+                self._scope._honcho,
+                metadata=response.metadata,
+                configuration=response.configuration,
+                created_at=response.created_at,
+                uid=response.uid,
+                is_active=response.is_active,
+            )
+
+        async def fetch_next(next_page: int) -> AsyncPage[SessionResponse, Session]:
+            return AsyncPage(
+                await fetch(next_page), SessionResponse, transform, fetch_next
+            )
+
+        return AsyncPage(await fetch(page), SessionResponse, transform, fetch_next)
+
+    async def status(self) -> dict[str, ScopeBackfillJob]:
+        """Get the backfill/reconciliation progress for this scope asynchronously.
+
+        See Scope.status for details.
+        """
+        await self._scope._honcho._ensure_workspace_async()
+        data = await self._scope._honcho._async_http_client.get(
+            routes.scope_status(self._scope.workspace_id, self._scope.id)
+        )
+        return ScopeStatusResponse.model_validate(data).backfill_status

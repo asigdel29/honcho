@@ -37,6 +37,62 @@ async def test_session_metadata(client_fixture: tuple[Honcho, str]):
 
 
 @pytest.mark.asyncio
+async def test_session_fetch_methods_refresh_cached_status_fields(
+    client_fixture: tuple[Honcho, str],
+):
+    """
+    Tests that fetch-style session methods populate created_at and is_active.
+    """
+    honcho_client, client_type = client_fixture
+    session_id = "test-session-refresh-cache"
+
+    if client_type == "async":
+        await honcho_client.aio.session(id=session_id)
+        session = Session(session_id, honcho_client)
+
+        assert session.created_at is None
+        assert session.is_active is None
+
+        metadata = await session.aio.get_metadata()
+        assert metadata == {}
+        assert session.created_at is not None
+        assert session.is_active is True
+
+        session = Session(session_id, honcho_client)
+        await session.aio.refresh()
+        assert session.created_at is not None
+        assert session.is_active is True
+
+        session = Session(session_id, honcho_client)
+        configuration = await session.aio.get_configuration()
+        assert configuration is not None
+        assert session.created_at is not None
+        assert session.is_active is True
+    else:
+        honcho_client.session(id=session_id)
+        session = Session(session_id, honcho_client)
+
+        assert session.created_at is None
+        assert session.is_active is None
+
+        metadata = session.get_metadata()
+        assert metadata == {}
+        assert session.created_at is not None
+        assert session.is_active is True
+
+        session = Session(session_id, honcho_client)
+        session.refresh()
+        assert session.created_at is not None
+        assert session.is_active is True
+
+        session = Session(session_id, honcho_client)
+        configuration = session.get_configuration()
+        assert configuration is not None
+        assert session.created_at is not None
+        assert session.is_active is True
+
+
+@pytest.mark.asyncio
 async def test_session_peer_management(
     client_fixture: tuple[Honcho, str],
 ):
@@ -142,6 +198,55 @@ async def test_session_peer_config(client_fixture: tuple[Honcho, str]):
         retrieved_config = session.get_peer_configuration(peer)
         assert retrieved_config.observe_me
         assert retrieved_config.observe_others
+
+
+@pytest.mark.asyncio
+async def test_session_create_with_peers(client_fixture: tuple[Honcho, str]):
+    """
+    Tests creating a session with peers attached in a single call.
+    """
+    honcho_client, client_type = client_fixture
+
+    if client_type == "async":
+        session = await honcho_client.aio.session(
+            id="test-session-create-peers-async",
+            peers=["create-peer-async-a", "create-peer-async-b"],
+        )
+        assert isinstance(session, Session)
+        peers = await session.aio.peers()
+        peer_ids = {p.id for p in peers}
+        assert "create-peer-async-a" in peer_ids
+        assert "create-peer-async-b" in peer_ids
+
+        config = SessionPeerConfig(observe_me=True, observe_others=False)
+        peer = await honcho_client.aio.peer(id="create-peer-async-config")
+        session_with_config = await honcho_client.aio.session(
+            id="test-session-create-peers-config-async",
+            peers=[(peer, config)],
+        )
+        retrieved = await session_with_config.aio.get_peer_configuration(peer)
+        assert retrieved.observe_me is True
+        assert retrieved.observe_others is False
+    else:
+        session = honcho_client.session(
+            id="test-session-create-peers",
+            peers=["create-peer-a", "create-peer-b"],
+        )
+        assert isinstance(session, Session)
+        peers = session.peers()
+        peer_ids = {p.id for p in peers}
+        assert "create-peer-a" in peer_ids
+        assert "create-peer-b" in peer_ids
+
+        config = SessionPeerConfig(observe_me=True, observe_others=False)
+        peer = honcho_client.peer(id="create-peer-config")
+        session_with_config = honcho_client.session(
+            id="test-session-create-peers-config",
+            peers=[(peer, config)],
+        )
+        retrieved = session_with_config.get_peer_configuration(peer)
+        assert retrieved.observe_me is True
+        assert retrieved.observe_others is False
 
 
 @pytest.mark.asyncio
@@ -630,3 +735,67 @@ async def test_session_clone_with_cutoff(
         original_messages_page = session.messages()
         original_messages = list(original_messages_page)
         assert len(original_messages) == 3
+
+
+@pytest.mark.asyncio
+async def test_session_peer_joined_at(client_fixture: tuple[Honcho, str]):
+    """joined_at is sent by every call that takes a SessionPeerConfig, and the
+    server accepts it."""
+    import datetime
+
+    from sdks.python.src.honcho.utils.peers import normalize_peers_to_dict
+
+    old = datetime.datetime(2020, 1, 1, tzinfo=datetime.UTC)
+    config = SessionPeerConfig(observe_others=None, observe_me=False, joined_at=old)
+    assert normalize_peers_to_dict([("p", config)]) == {
+        "p": {"observe_me": False, "joined_at": "2020-01-01T00:00:00Z"}
+    }
+
+    honcho_client, client_type = client_fixture
+    if client_type == "async":
+        session = await honcho_client.aio.session(
+            id="test-session-joined-at", peers=[("p-joined-a", config)]
+        )
+        await session.aio.add_peers([("p-joined-b", config)])
+        await session.aio.set_peers([("p-joined-a", config), ("p-joined-b", config)])
+        await session.aio.set_peer_configuration("p-joined-a", config)
+        retrieved = await session.aio.get_peer_configuration("p-joined-a")
+    else:
+        session = honcho_client.session(
+            id="test-session-joined-at", peers=[("p-joined-a", config)]
+        )
+        session.add_peers([("p-joined-b", config)])
+        session.set_peers([("p-joined-a", config), ("p-joined-b", config)])
+        session.set_peer_configuration("p-joined-a", config)
+        retrieved = session.get_peer_configuration("p-joined-a")
+    # Write-only: the configuration read does not carry it.
+    assert retrieved.observe_me is False
+    assert retrieved.joined_at is None
+
+    # The server rejects a future join time, so a call that raises here is a
+    # call that really sent the field.
+    future = SessionPeerConfig(
+        observe_others=None, observe_me=None, joined_at=old.replace(year=2999)
+    )
+    if client_type == "async":
+        with pytest.raises(Exception, match="future"):
+            await session.aio.add_peers([("p-joined-a", future)])
+        with pytest.raises(Exception, match="future"):
+            await session.aio.set_peers([("p-joined-a", future)])
+        with pytest.raises(Exception, match="future"):
+            await session.aio.set_peer_configuration("p-joined-a", future)
+        with pytest.raises(Exception, match="future"):
+            await honcho_client.aio.session(
+                id="test-session-joined-at", peers=[("p-joined-a", future)]
+            )
+    else:
+        with pytest.raises(Exception, match="future"):
+            session.add_peers([("p-joined-a", future)])
+        with pytest.raises(Exception, match="future"):
+            session.set_peers([("p-joined-a", future)])
+        with pytest.raises(Exception, match="future"):
+            session.set_peer_configuration("p-joined-a", future)
+        with pytest.raises(Exception, match="future"):
+            honcho_client.session(
+                id="test-session-joined-at", peers=[("p-joined-a", future)]
+            )

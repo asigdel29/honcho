@@ -16,6 +16,10 @@ def workspace(workspace_id: str) -> str:
     return f"/{API_VERSION}/workspaces/{workspace_id}"
 
 
+def workspace_chat(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/chat"
+
+
 def workspace_search(workspace_id: str) -> str:
     return f"/{API_VERSION}/workspaces/{workspace_id}/search"
 
@@ -24,8 +28,48 @@ def workspace_queue_status(workspace_id: str) -> str:
     return f"/{API_VERSION}/workspaces/{workspace_id}/queue/status"
 
 
+def workspace_ingest(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/ingest"
+
+
+def workspace_ingest_derive(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/ingest/derive"
+
+
+def workspace_ingest_link(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/ingest/link"
+
+
+def workspace_ingest_unlink(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/ingest/unlink"
+
+
+def workspace_ingest_reset(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/ingest/reset"
+
+
+def workspace_ingest_status(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/ingest/status"
+
+
+def workspace_ingest_people(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/ingest/people"
+
+
+def workspace_ingest_sessions(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/ingest/sessions"
+
+
 def workspace_schedule_dream(workspace_id: str) -> str:
     return f"/{API_VERSION}/workspaces/{workspace_id}/schedule_dream"
+
+
+def dreams_list(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/dreams/list"
+
+
+def dream(workspace_id: str, run_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/dreams/{run_id}"
 
 
 # Peer routes
@@ -100,6 +144,39 @@ def session_peers(workspace_id: str, session_id: str) -> str:
 
 def session_peer_config(workspace_id: str, session_id: str, peer_id: str) -> str:
     return f"/{API_VERSION}/workspaces/{workspace_id}/sessions/{session_id}/peers/{peer_id}/config"
+
+
+# Scope routes
+def scopes(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/scopes"
+
+
+def scopes_list(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/scopes/list"
+
+
+def scope(workspace_id: str, scope_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/scopes/{scope_id}"
+
+
+def scope_sessions(workspace_id: str, scope_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/scopes/{scope_id}/sessions"
+
+
+def scope_sessions_remove(workspace_id: str, scope_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/scopes/{scope_id}/sessions/remove"
+
+
+def scope_sessions_list(workspace_id: str, scope_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/scopes/{scope_id}/sessions/list"
+
+
+def scope_session(workspace_id: str, scope_id: str, session_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/scopes/{scope_id}/sessions/{session_id}"
+
+
+def scope_status(workspace_id: str, scope_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/scopes/{scope_id}/status"
 
 
 # Message routes

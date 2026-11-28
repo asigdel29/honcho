@@ -14,6 +14,11 @@ import type {
   PageResponse,
 } from '../src/types/api'
 
+function expectValidDateString(value: string): void {
+  const parsedDate = new Date(value)
+  expect(Number.isNaN(parsedDate.getTime())).toBe(false)
+}
+
 // =============================================================================
 // Response Shape Assertions
 // =============================================================================
@@ -25,11 +30,12 @@ export function assertWorkspaceShape(workspace: WorkspaceResponse): void {
   expect(workspace).toBeDefined()
   expect(typeof workspace.id).toBe('string')
   expect(workspace.id.length).toBeGreaterThan(0)
+  expect(typeof workspace.uid).toBe('string')
+  expect(workspace.uid).not.toBe(workspace.id)
   expect(typeof workspace.metadata).toBe('object')
   expect(typeof workspace.configuration).toBe('object')
   expect(typeof workspace.created_at).toBe('string')
-  // Validate ISO 8601 date format
-  expect(() => new Date(workspace.created_at)).not.toThrow()
+  expectValidDateString(workspace.created_at)
 }
 
 /**
@@ -39,11 +45,13 @@ export function assertPeerShape(peer: PeerResponse): void {
   expect(peer).toBeDefined()
   expect(typeof peer.id).toBe('string')
   expect(peer.id.length).toBeGreaterThan(0)
+  expect(typeof peer.uid).toBe('string')
+  expect(peer.uid).not.toBe(peer.id)
   expect(typeof peer.workspace_id).toBe('string')
   expect(typeof peer.metadata).toBe('object')
   expect(typeof peer.configuration).toBe('object')
   expect(typeof peer.created_at).toBe('string')
-  expect(() => new Date(peer.created_at)).not.toThrow()
+  expectValidDateString(peer.created_at)
 }
 
 /**
@@ -53,12 +61,14 @@ export function assertSessionShape(session: SessionResponse): void {
   expect(session).toBeDefined()
   expect(typeof session.id).toBe('string')
   expect(session.id.length).toBeGreaterThan(0)
+  expect(typeof session.uid).toBe('string')
+  expect(session.uid).not.toBe(session.id)
   expect(typeof session.workspace_id).toBe('string')
   expect(typeof session.is_active).toBe('boolean')
   expect(typeof session.metadata).toBe('object')
   expect(typeof session.configuration).toBe('object')
   expect(typeof session.created_at).toBe('string')
-  expect(() => new Date(session.created_at)).not.toThrow()
+  expectValidDateString(session.created_at)
 }
 
 /**
@@ -76,7 +86,7 @@ export function assertMessageShape(message: Message): void {
   expect(typeof message.createdAt).toBe('string')
   expect(typeof message.tokenCount).toBe('number')
   expect(message.tokenCount).toBeGreaterThanOrEqual(0)
-  expect(() => new Date(message.createdAt)).not.toThrow()
+  expectValidDateString(message.createdAt)
 }
 
 /**
@@ -91,7 +101,7 @@ export function assertConclusionShape(conclusion: ConclusionResponse): void {
   expect(typeof conclusion.observed_id).toBe('string')
   expect(typeof conclusion.session_id).toBe('string')
   expect(typeof conclusion.created_at).toBe('string')
-  expect(() => new Date(conclusion.created_at)).not.toThrow()
+  expectValidDateString(conclusion.created_at)
 }
 
 /**
@@ -134,7 +144,9 @@ export function testMessage(index?: number): string {
 /**
  * Generate test metadata.
  */
-export function testMetadata(extra?: Record<string, unknown>): Record<string, unknown> {
+export function testMetadata(
+  extra?: Record<string, unknown>
+): Record<string, unknown> {
   return {
     test: true,
     timestamp: Date.now(),

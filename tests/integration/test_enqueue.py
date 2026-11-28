@@ -1,4 +1,6 @@
-from datetime import datetime, timezone
+import sys
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -8,6 +10,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, models, schemas
+from src.config import settings
+from src.db import tenant_context
 from src.deriver import enqueue
 from src.deriver.enqueue import generate_queue_records
 from src.models import Peer, QueueItem, Workspace
@@ -77,7 +81,7 @@ class TestEnqueueFunction:
     async def test_empty_payload_skips_enqueue(self, caplog: pytest.LogCaptureFixture):
         """Test that empty payload list is handled gracefully"""
         with caplog.at_level("DEBUG"):
-            await enqueue([])
+            await enqueue([], tenant_id=None)
 
     @pytest.mark.asyncio
     async def test_malformed_payload_logs_error(self, caplog: pytest.LogCaptureFixture):
@@ -85,7 +89,9 @@ class TestEnqueueFunction:
         malformed_payload = [{"incomplete": "data"}]
 
         with caplog.at_level("ERROR"):
-            await enqueue(malformed_payload)  # Should not raise, but log error
+            await enqueue(
+                malformed_payload, tenant_id=None
+            )  # Should not raise, but log error
 
     # SESSION MESSAGES
     @pytest.mark.asyncio
@@ -114,15 +120,15 @@ class TestEnqueueFunction:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # When deriver is disabled, only summary records should be created (if applicable)
         # Since this is message 1, and 1 % 20 != 0 and 1 % 60 != 0, no summary should be created
         # No representation records should be created either (deriver disabled)
-        assert (
-            final_count == initial_count
-        ), f"Expected no queue items, but got {final_count - initial_count}"
+        assert final_count == initial_count, (
+            f"Expected no queue items, but got {final_count - initial_count}"
+        )
 
     @pytest.mark.asyncio
     async def test_session_normal_processing_single_peer(
@@ -132,16 +138,17 @@ class TestEnqueueFunction:
     ):
         test_workspace, test_peer = sample_data
 
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={test_peer.name: schemas.SessionPeerConfig(observe_me=True)},
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={test_peer.name: schemas.SessionPeerConfigInput(observe_me=True)},
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
         await db_session.commit()
 
         payload = await self.create_sample_payload(
@@ -152,7 +159,7 @@ class TestEnqueueFunction:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # Should create 1 queue items: 1 representation
@@ -182,19 +189,20 @@ class TestEnqueueFunction:
         )
         db_session.add(test_peer2)
 
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        test_peer1.name: schemas.SessionPeerConfig(),
-                        test_peer2.name: schemas.SessionPeerConfig(),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    test_peer1.name: schemas.SessionPeerConfigInput(),
+                    test_peer2.name: schemas.SessionPeerConfigInput(),
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
 
         await db_session.commit()
 
@@ -208,7 +216,7 @@ class TestEnqueueFunction:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # Should create NUM_MESSAGES * queue items:
@@ -242,19 +250,22 @@ class TestEnqueueFunction:
         )
         db_session.add(test_peer2)
 
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        test_peer1.name: schemas.SessionPeerConfig(),
-                        test_peer2.name: schemas.SessionPeerConfig(observe_others=True),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    test_peer1.name: schemas.SessionPeerConfigInput(),
+                    test_peer2.name: schemas.SessionPeerConfigInput(
+                        observe_others=True
+                    ),
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
         await db_session.commit()
 
         NUM_MESSAGES = 3
@@ -267,7 +278,7 @@ class TestEnqueueFunction:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # With deduplication: 1 queue item per message (with all observers in a list)
@@ -309,22 +320,23 @@ class TestEnqueueFunction:
         db_session.add(unobserving_peer)
 
         # Create session
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        test_peer1.name: schemas.SessionPeerConfig(observe_me=True),
-                        observing_peer.name: schemas.SessionPeerConfig(
-                            observe_others=True
-                        ),
-                        unobserving_peer.name: schemas.SessionPeerConfig(),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    test_peer1.name: schemas.SessionPeerConfigInput(observe_me=True),
+                    observing_peer.name: schemas.SessionPeerConfigInput(
+                        observe_others=True
+                    ),
+                    unobserving_peer.name: schemas.SessionPeerConfigInput(),
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
         await db_session.commit()
 
         NUM_MESSAGES = 3
@@ -337,7 +349,7 @@ class TestEnqueueFunction:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # With deduplication: 1 queue item per message (with all observers in a list)
@@ -373,16 +385,19 @@ class TestEnqueueFunction:
         test_peer.configuration = {"observe_me": True}
 
         # Create session
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={test_peer.name: schemas.SessionPeerConfig(observe_me=False)},
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    test_peer.name: schemas.SessionPeerConfigInput(observe_me=False)
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
 
         await db_session.commit()
 
@@ -394,7 +409,7 @@ class TestEnqueueFunction:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # Should create 0 queue items
@@ -420,22 +435,23 @@ class TestEnqueueFunction:
 
         db_session.add_all([additional_sender_peer, observer_peer])
 
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        test_peer1.name: schemas.SessionPeerConfig(),
-                        additional_sender_peer.name: schemas.SessionPeerConfig(),
-                        observer_peer.name: schemas.SessionPeerConfig(
-                            observe_others=True
-                        ),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    test_peer1.name: schemas.SessionPeerConfigInput(),
+                    additional_sender_peer.name: schemas.SessionPeerConfigInput(),
+                    observer_peer.name: schemas.SessionPeerConfigInput(
+                        observe_others=True
+                    ),
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
         await db_session.commit()
 
         payload1 = await self.create_sample_payload(
@@ -455,7 +471,7 @@ class TestEnqueueFunction:
         payload = payload1 + payload2
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # With deduplication: 1 queue item per message (2 messages total)
@@ -501,21 +517,22 @@ class TestEnqueueFunction:
         db_session.add(observer_peer)
 
         # Create session with both peers
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        sender_peer.name: schemas.SessionPeerConfig(observe_me=True),
-                        observer_peer.name: schemas.SessionPeerConfig(
-                            observe_others=True
-                        ),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    sender_peer.name: schemas.SessionPeerConfigInput(observe_me=True),
+                    observer_peer.name: schemas.SessionPeerConfigInput(
+                        observe_others=True
+                    ),
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
         await db_session.commit()
 
         # Simulate sender leaving the session by setting left_at
@@ -528,7 +545,7 @@ class TestEnqueueFunction:
             )
         )
         session_peer = session_peer_result.scalar_one()
-        session_peer.left_at = datetime.now(timezone.utc)
+        session_peer.left_at = datetime.now(UTC)
         await db_session.commit()
 
         # Create message payload from the peer who left
@@ -540,7 +557,7 @@ class TestEnqueueFunction:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # With deduplication: 1 queue item per message with all observers
@@ -579,24 +596,25 @@ class TestEnqueueFunction:
         db_session.add_all([observer_who_left, observer_who_stayed])
 
         # Create session with all peers
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        sender_peer.name: schemas.SessionPeerConfig(observe_me=True),
-                        observer_who_left.name: schemas.SessionPeerConfig(
-                            observe_others=True
-                        ),
-                        observer_who_stayed.name: schemas.SessionPeerConfig(
-                            observe_others=True
-                        ),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    sender_peer.name: schemas.SessionPeerConfigInput(observe_me=True),
+                    observer_who_left.name: schemas.SessionPeerConfigInput(
+                        observe_others=True
+                    ),
+                    observer_who_stayed.name: schemas.SessionPeerConfigInput(
+                        observe_others=True
+                    ),
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
         await db_session.commit()
 
         # Simulate one observer leaving the session
@@ -609,7 +627,7 @@ class TestEnqueueFunction:
             )
         )
         session_peer = session_peer_result.scalar_one()
-        session_peer.left_at = datetime.now(timezone.utc)
+        session_peer.left_at = datetime.now(UTC)
         await db_session.commit()
 
         # Create message payload
@@ -621,7 +639,7 @@ class TestEnqueueFunction:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # With deduplication: 1 queue item per message with all observers
@@ -640,68 +658,6 @@ class TestEnqueueFunction:
         assert observer_who_left.name not in observers
         assert observer_who_stayed.name in observers
         assert sender_peer.name in observers
-
-    @pytest.mark.asyncio
-    async def test_sender_not_in_peer_configuration_uses_defaults(
-        self,
-        db_session: AsyncSession,
-        sample_data: tuple[Workspace, Peer],
-    ):
-        """Test get_effective_observe_me handles missing sender configuration gracefully"""
-        test_workspace, existing_peer = sample_data
-
-        # Create observer peer
-        observer_peer = models.Peer(
-            workspace_name=test_workspace.name, name=str(generate_nanoid())
-        )
-        db_session.add(observer_peer)
-
-        # Create session with only observer (sender not in peers_with_configuration)
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        observer_peer.name: schemas.SessionPeerConfig(
-                            observe_others=True
-                        ),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
-        await db_session.commit()
-
-        # Create message from peer NOT in the session configuration
-        # This simulates the race condition where a peer left after sending
-        payload = await self.create_sample_payload(
-            db_session,
-            workspace_name=test_workspace.name,
-            session_name=test_session.name,
-            peer_name=existing_peer.name,
-        )
-
-        initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
-        final_count = await self.count_queue_items(db_session)
-
-        # With deduplication: 1 queue item per message with all observers
-        assert final_count - initial_count == 1
-
-        result = await db_session.execute(
-            select(QueueItem).where(QueueItem.session_id == test_session.id)
-        )
-        queue_items = result.scalars().all()
-
-        assert len(queue_items) == 1
-        item = queue_items[0]
-        assert item.payload.get("task_type") == "representation"
-        assert item.payload.get("observed") == existing_peer.name
-        observers = item.payload.get("observers")
-        assert observers is not None
-        assert existing_peer.name in observers  # self-observation (default)
-        assert observer_peer.name in observers  # observer (observing others)
 
     @pytest.mark.asyncio
     async def test_mixed_active_inactive_peers_complex_scenario(
@@ -736,30 +692,31 @@ class TestEnqueueFunction:
         )
 
         # Create session with all peers having different configurations
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        sender_peer.name: schemas.SessionPeerConfig(observe_me=True),
-                        active_observer.name: schemas.SessionPeerConfig(
-                            observe_others=True
-                        ),
-                        inactive_observer.name: schemas.SessionPeerConfig(
-                            observe_others=True
-                        ),
-                        active_non_observer.name: schemas.SessionPeerConfig(
-                            observe_others=False
-                        ),
-                        inactive_non_observer.name: schemas.SessionPeerConfig(
-                            observe_others=False
-                        ),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    sender_peer.name: schemas.SessionPeerConfigInput(observe_me=True),
+                    active_observer.name: schemas.SessionPeerConfigInput(
+                        observe_others=True
+                    ),
+                    inactive_observer.name: schemas.SessionPeerConfigInput(
+                        observe_others=True
+                    ),
+                    active_non_observer.name: schemas.SessionPeerConfigInput(
+                        observe_others=False
+                    ),
+                    inactive_non_observer.name: schemas.SessionPeerConfigInput(
+                        observe_others=False
+                    ),
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
         await db_session.commit()
 
         # Mark some peers as having left the session
@@ -773,7 +730,7 @@ class TestEnqueueFunction:
                 )
             )
             session_peer = session_peer_result.scalar_one()
-            session_peer.left_at = datetime.now(timezone.utc)
+            session_peer.left_at = datetime.now(UTC)
         await db_session.commit()
 
         # Create message payload from sender
@@ -785,7 +742,7 @@ class TestEnqueueFunction:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # With deduplication: 1 queue item per message with all observers
@@ -867,6 +824,28 @@ class TestGetEffectiveObserveMeFunction:
 
         assert result is False
 
+    @pytest.mark.parametrize(
+        "peer_config",
+        [{"observe_me": "sometimes"}, {"observe_me": [1]}, ["observe_me"]],
+    )
+    def test_malformed_peer_config_falls_back_to_default(self, peer_config: Any):
+        """A malformed stored peer config is ignored instead of raising."""
+        from src.deriver.enqueue import get_effective_observe_me
+
+        peers_with_configuration: dict[str, list[Any]] = {"sender": [peer_config, {}]}
+
+        assert get_effective_observe_me("sender", peers_with_configuration) is True
+
+    def test_malformed_session_config_falls_back_to_peer_config(self):
+        """A malformed session-peer config is ignored; the peer config applies."""
+        from src.deriver.enqueue import get_effective_observe_me
+
+        peers_with_configuration: dict[str, list[Any]] = {
+            "sender": [{"observe_me": False}, {"observe_me": "sometimes"}]
+        }
+
+        assert get_effective_observe_me("sender", peers_with_configuration) is False
+
     def test_session_config_none_falls_back_to_peer_config(self):
         """Test that session config with None observe_me falls back to peer config"""
         from src.deriver.enqueue import get_effective_observe_me
@@ -915,9 +894,9 @@ class TestGetEffectiveObserveMeFunction:
                 observed = f"sender_{i}"
 
             result = get_effective_observe_me(observed, peers_with_configuration)
-            assert (
-                result == expected
-            ), f"Test case {i} failed: peer_config={peer_config}, session_config={session_config}, expected={expected}, got={result}"
+            assert result == expected, (
+                f"Test case {i} failed: peer_config={peer_config}, session_config={session_config}, expected={expected}, got={result}"
+            )
 
 
 @pytest.mark.asyncio
@@ -998,20 +977,21 @@ class TestAdvancedEnqueueEdgeCases:
         db_session.add_all([observer1, observer2])
 
         # Create session with all peers
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        sender_peer.name: schemas.SessionPeerConfig(observe_me=True),
-                        observer1.name: schemas.SessionPeerConfig(observe_others=True),
-                        observer2.name: schemas.SessionPeerConfig(observe_others=True),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    sender_peer.name: schemas.SessionPeerConfigInput(observe_me=True),
+                    observer1.name: schemas.SessionPeerConfigInput(observe_others=True),
+                    observer2.name: schemas.SessionPeerConfigInput(observe_others=True),
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
         await db_session.commit()
 
         # Mark all observers as having left
@@ -1025,7 +1005,7 @@ class TestAdvancedEnqueueEdgeCases:
                 )
             )
             session_peer = session_peer_result.scalar_one()
-            session_peer.left_at = datetime.now(timezone.utc)
+            session_peer.left_at = datetime.now(UTC)
         await db_session.commit()
 
         # Create message payload
@@ -1037,7 +1017,7 @@ class TestAdvancedEnqueueEdgeCases:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # Should create only 1 queue item: representation for sender only
@@ -1068,26 +1048,27 @@ class TestAdvancedEnqueueEdgeCases:
         db_session.add(observer_peer)
 
         # Create session
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        sender_peer.name: schemas.SessionPeerConfig(observe_me=True),
-                        observer_peer.name: schemas.SessionPeerConfig(
-                            observe_others=True
-                        ),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    sender_peer.name: schemas.SessionPeerConfigInput(observe_me=True),
+                    observer_peer.name: schemas.SessionPeerConfigInput(
+                        observe_others=True
+                    ),
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
         await db_session.commit()
 
         # Mark both as having left (observer left first, then sender)
 
-        base_time = datetime.now(timezone.utc)
+        base_time = datetime.now(UTC)
 
         # Observer left first
         observer_session_peer_result = await db_session.execute(
@@ -1122,7 +1103,7 @@ class TestAdvancedEnqueueEdgeCases:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # Should create only 1 queue item: representation for sender (using default config)
@@ -1154,20 +1135,21 @@ class TestAdvancedEnqueueEdgeCases:
         db_session.add(observer_peer)
 
         # Create session with only observer peer
-        test_session = (
-            await crud.get_or_create_session(
-                db_session,
-                schemas.SessionCreate(
-                    name=str(generate_nanoid()),
-                    peers={
-                        observer_peer.name: schemas.SessionPeerConfig(
-                            observe_others=True
-                        ),
-                    },
-                ),
-                test_workspace.name,
-            )
-        ).resource
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={
+                    observer_peer.name: schemas.SessionPeerConfigInput(
+                        observe_others=True
+                    ),
+                },
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
         await db_session.commit()
 
         # Create message from peer who was NEVER in the session
@@ -1179,7 +1161,7 @@ class TestAdvancedEnqueueEdgeCases:
         )
 
         initial_count = await self.count_queue_items(db_session)
-        await enqueue(payload)
+        await enqueue(payload, tenant_id=None)
         final_count = await self.count_queue_items(db_session)
 
         # With deduplication: 1 queue item per message with all observers
@@ -1231,7 +1213,7 @@ class TestGenerateQueueRecordsSeqInSession:
             "session_name": test_session.name,
             "content": "Test message",
             "seq_in_session": 20,  # Multiple of MESSAGES_PER_SHORT_SUMMARY to trigger summary creation
-            "created_at": datetime.now(timezone.utc),  # Required by create_payload
+            "created_at": datetime.now(UTC),  # Required by create_payload
         }
 
         # Mock the CRUD function to track if it's called
@@ -1308,7 +1290,7 @@ class TestGenerateQueueRecordsSeqInSession:
             "workspace_name": test_workspace.name,
             "session_name": test_session.name,
             "content": "Test message",
-            "created_at": datetime.now(timezone.utc),
+            "created_at": datetime.now(UTC),
             # seq_in_session is MISSING
         }
 
@@ -1361,3 +1343,117 @@ class TestGenerateQueueRecordsSeqInSession:
             for record in summary_records:
                 # Should use the value from CRUD fallback (60)
                 assert record["payload"]["message_seq_in_session"] == 60
+
+
+class TestEnqueueTenant:
+    """Under MULTI_TENANT, enqueue works from the tenant it is handed, not from
+    whatever tenant happens to be bound when the background task runs."""
+
+    @pytest.fixture(autouse=True)
+    def _no_dream_scheduler(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The scheduler is a process global that other tests install and never
+        # clear, so whether enqueue reaches tracked_db or stops at dream
+        # cancellation would depend on test order. Pin it off; the cancellation
+        # test installs its own.
+        # The package re-exports the function under the module's name, so reach
+        # the module itself through sys.modules.
+        monkeypatch.setattr(
+            sys.modules["src.deriver.enqueue"], "get_dream_scheduler", lambda: None
+        )
+
+    async def _session_payload(
+        self, db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
+    ) -> list[dict[str, Any]]:
+        test_workspace, test_peer = sample_data
+        write_result = await crud.get_or_create_session(
+            db_session,
+            schemas.SessionCreate(
+                name=str(generate_nanoid()),
+                peers={test_peer.name: schemas.SessionPeerConfigInput(observe_me=True)},
+            ),
+            test_workspace.name,
+        )
+        await db_session.commit()
+        await write_result.post_commit()
+        test_session = write_result.resource
+        await db_session.commit()
+        return await TestEnqueueFunction().create_sample_payload(
+            db_session,
+            workspace_name=test_workspace.name,
+            session_name=test_session.name,
+            peer_name=test_peer.name,
+        )
+
+    async def _queued_tenants(
+        self, db_session: AsyncSession, payload: list[dict[str, Any]]
+    ) -> list[str | None]:
+        message_ids = [item["message_id"] for item in payload]
+        result = await db_session.execute(
+            select(QueueItem.tenant_id).where(QueueItem.message_id.in_(message_ids))
+        )
+        return list(result.scalars())
+
+    @pytest.mark.asyncio
+    async def test_explicit_tenant_needs_nothing_bound(
+        self,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        # Enqueue reads only the rows of the tenant that it gets, thus the rows
+        # belong to that tenant. The id is unique: tenants rows outlive the clear.
+        tenant = f"t-enqueue-{generate_nanoid(size=8)}"
+        token = tenant_context.set(tenant)
+        try:
+            db_session.add(models.Tenant(tenant_id=tenant))
+            workspace = Workspace(name=str(generate_nanoid()))
+            db_session.add(workspace)
+            await db_session.flush()
+            peer = Peer(name=str(generate_nanoid()), workspace_name=workspace.name)
+            db_session.add(peer)
+            await db_session.commit()
+            payload = await self._session_payload(db_session, (workspace, peer))
+        finally:
+            tenant_context.reset(token)
+        monkeypatch.setattr(settings, "MULTI_TENANT", True)
+        assert tenant_context.get() is None
+
+        await enqueue(payload, tenant_id=tenant)
+
+        assert await self._queued_tenants(db_session, payload) == [tenant]
+
+    @pytest.mark.asyncio
+    async def test_without_a_tenant_nothing_is_enqueued(
+        self,
+        db_session: AsyncSession,
+        sample_data: tuple[Workspace, Peer],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """The failure the explicit tenant prevents: with nothing bound and none
+        passed, tracked_db fails closed before anything is written."""
+        payload = await self._session_payload(db_session, sample_data)
+        monkeypatch.setattr(settings, "MULTI_TENANT", True)
+
+        with pytest.raises(ValueError, match="requires a tenant"):
+            await enqueue(payload, tenant_id=None)
+
+        assert await self._queued_tenants(db_session, payload) == []
+
+    @pytest.mark.asyncio
+    async def test_dream_cancellation_is_scoped_to_the_passed_tenant(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        scheduler = SimpleNamespace(
+            cancel_dreams_for_observed=AsyncMock(return_value=set())
+        )
+        monkeypatch.setattr(
+            sys.modules["src.deriver.enqueue"], "get_dream_scheduler", lambda: scheduler
+        )
+
+        await enqueue(
+            [{"workspace_name": "ws", "peer_name": "alice", "session_name": None}],
+            tenant_id="tenant-t",
+        )
+
+        scheduler.cancel_dreams_for_observed.assert_awaited_once_with(
+            "ws", "alice", tenant_id="tenant-t"
+        )

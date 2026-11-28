@@ -1,37 +1,37 @@
 ---
-title: "Guides, Cookbooks, and Integrations"
-sidebarTitle: 'Overview'
-description: 'Helpful guides and design patterns for building with Honcho'
-icon: 'hat-wizard'
+title: "Integrations"
+sidebarTitle: "All Integrations"
+description: "Give the agents and tools you already use long-term memory with Honcho"
+icon: "grid-2"
+mode: "wide"
 ---
 
-<Note> Before you start a guide, follow [Quickstart](/v3/documentation/introduction/quickstart) to get up and running with Honcho in your language of choice. </Note>
+import { IntegrationsCatalog } from "/snippets/integrations-catalog.jsx";
 
-These guides provide concrete examples and implementation patterns for building with Honcho. Whether you're integrating Honcho into existing platforms, exploring advanced features, or getting up and running quickly, you'll find working code you can adapt to your needs.
+Install a plugin and your agent remembers who you are, what you're working on, and what it was doing — across sessions, restarts, and tools. All integrations share one Honcho workspace, so memory formed in one carries over to the rest.
 
-Each guide focuses on a specific use case with practical examples. The goal is to get you from idea to working prototype as quickly as possible, then provide the depth you need to scale and customize.
+<Tip>
+Install them all with one command. `honcho install` finds the agents on your machine and adds Honcho to the ones you pick. It sets up Claude Code, Hermes, OpenClaw and Pi with their plugin, and Codex with the MCP server and skill. For any other agent it finds, it links to that agent's setup guide.
 
+```bash
+uvx honcho-cli install
+```
+</Tip>
 
-## Getting Started
-Quick integration guides to get up and running:
+<IntegrationsCatalog />
 
-<CardGroup cols={2}>
-  <Card title="MCP Integration" icon="link" href="/v3/guides/integrations/mcp">
-    Get Honcho running with a single prompt in Claude Code
+## Don't see your tool?
+
+<Columns cols={3}>
+  <Card title="Use the MCP server" icon="star-of-life" href="/v3/guides/integrations/mcp">
+    Works with any MCP-compatible client.
   </Card>
-  <Card title="LangGraph" icon="diagram-project" href="/v3/guides/integrations/langgraph">
-    Add persistent memory and theory of mind to your LangGraph agents
+  <Card title="Build with the SDK" icon="code" href="/v3/documentation/introduction/quickstart">
+    Add Honcho to your own agent in Python or TypeScript.
   </Card>
-</CardGroup>
+  <Card title="Share memory across tools" icon="diagram-project" href="/v3/guides/recipes/unified-memory-setup">
+    One workspace for your chat companion, coding agent, and ingestion jobs.
+  </Card>
+</Columns>
 
-## Application Interfaces
-Ready-to-use integration patterns for popular platforms:
-
-<CardGroup cols={2}>
-  <Card title="Discord Bot" icon="discord" href="/v3/guides/discord">
-    Build a Discord bot that remembers users across conversations
-  </Card>
-  <Card title="Telegram Bot" icon="telegram" href="/v3/guides/telegram">
-    Create a Telegram bot with persistent user understanding
-  </Card>
-</CardGroup>
+Looking for end-to-end builds? See the tutorials for [Discord](/v3/guides/discord), [Telegram](/v3/guides/telegram), and a [voice robot](/v3/guides/integrations/reachy-mini).

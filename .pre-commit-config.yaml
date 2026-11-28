@@ -24,15 +24,15 @@ repos:
 
   # Python code formatting and linting with ruff
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.8.4
+    rev: v0.15.12
     hooks:
       # Linter - only on Python directories
-      - id: ruff
+      - id: ruff-check
         args: [--fix]
-        files: ^(src/|tests/|scripts/|migrations/|sdks/python/).*\.py$
+        files: ^(src/|tests/|scripts/|migrations/|sdks/python/|sandbox/).*\.py$
       # Formatter - only on Python directories
       - id: ruff-format
-        files: ^(src/|tests/|scripts/|migrations/|sdks/python/).*\.py$
+        files: ^(src/|tests/|scripts/|migrations/|sdks/python/|sandbox/).*\.py$
 
   # Security checks - only on main src code (not tests/scripts)
   - repo: https://github.com/PyCQA/bandit
@@ -60,7 +60,7 @@ repos:
         language: system
         files: ^(src/|tests/|sdks/python/|scripts/).*\.py$
         require_serial: true
-        pass_filenames: false
+        pass_filenames: true
 
       # Run main application tests
       - id: pytest-main
@@ -90,6 +90,15 @@ repos:
         stages: [pre-push]
         pass_filenames: false
 
+      # Ensure the alembic migration graph has a single head
+      - id: check-alembic-heads
+        name: check alembic migrations have a single head
+        entry: uv run python scripts/check_alembic_heads.py
+        language: system
+        files: ^migrations/versions/.*\.py$
+        stages: [pre-push]
+        pass_filenames: false
+
       # Run Python SDK tests (if they exist)
       - id: pytest-python-sdk
         name: pytest (Python SDK)
@@ -99,7 +108,16 @@ repos:
         stages: [pre-push]
         pass_filenames: false
 
-      # TypeScript build with bun (tests run via pytest)
+      # TypeScript SDK tests against a throwaway API + mock LLM provider
+      - id: typescript-sdk-tests
+        name: TypeScript SDK tests
+        entry: bash -c 'cd sdks/typescript && bun run test'
+        language: system
+        files: ^(sdks/typescript/(src|__tests__)/.*\.ts|scripts/run_ts_sdk_tests\.py)$
+        stages: [pre-push]
+        pass_filenames: false
+
+      # TypeScript build with bun
       - id: typescript-check
         name: TypeScript build
         entry: bash -c 'if [ -f "sdks/typescript/package.json" ]; then cd sdks/typescript && bun run build; fi'

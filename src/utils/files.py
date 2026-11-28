@@ -1,5 +1,7 @@
+import asyncio
 import datetime
 import logging
+import zlib
 from io import BytesIO
 from typing import Any, Protocol
 
@@ -10,7 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import schemas
 from src.config import settings
-from src.exceptions import FileProcessingError, UnsupportedFileTypeError
+from src.exceptions import (
+    FileProcessingError,
+    UnsupportedFileTypeError,
+    ValidationException,
+)
 from src.schemas import Message
 
 logger = logging.getLogger(__name__)
@@ -21,20 +27,66 @@ class FileProcessor(Protocol):
     def supports_file_type(self, content_type: str) -> bool: ...
 
 
+# Builtin errors pypdf leaks on malformed input instead of raising PyPdfError.
+# They only mean "bad upload" when pypdf itself raised them; see
+# `_raised_by_pypdf`.
+_PYPDF_LEAKED_ERRORS = (
+    ValueError,
+    KeyError,
+    IndexError,
+    TypeError,
+    AttributeError,
+    OverflowError,
+    RecursionError,
+)
+
+
+def _raised_by_pypdf(exc: BaseException) -> bool:
+    """Whether the innermost frame of `exc`'s traceback is pypdf's own code."""
+    tb = exc.__traceback__
+    if tb is None:
+        return False
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    module = tb.tb_frame.f_globals.get("__name__", "")
+    return module == "pypdf" or module.startswith("pypdf.")
+
+
+def _read_pdf_pages(content: bytes) -> list[str]:
+    from pypdf import PdfReader
+
+    reader = PdfReader(BytesIO(content))
+    return [page.extract_text() for page in reader.pages]
+
+
 class PDFProcessor:
     def supports_file_type(self, content_type: str) -> bool:
         return content_type == "application/pdf"
 
     async def extract_text(self, content: bytes) -> str:
-        import pdfplumber
+        from pypdf.errors import PyPdfError
 
-        with pdfplumber.open(BytesIO(content)) as pdf_reader:
-            text_parts: list[str] = []
-            for page_num, page in enumerate(pdf_reader.pages):
-                text = page.extract_text()
-                if text and text.strip():
-                    text_parts.append(f"[Page {page_num + 1}]\n{text}")
-            return "\n\n".join(text_parts)
+        try:
+            # pypdf is synchronous and a crafted file can keep it busy for a
+            # long time, so parse off the event loop to stall one request
+            # rather than the whole worker.
+            page_texts = await asyncio.to_thread(_read_pdf_pages, content)
+        except (PyPdfError, zlib.error) as exc:
+            raise ValidationException("Uploaded PDF could not be read") from exc
+        except _PYPDF_LEAKED_ERRORS as exc:
+            # A builtin error from anywhere else is a bug, so it stays a 500.
+            if not _raised_by_pypdf(exc):
+                raise
+            # Logged with its traceback so a pypdf bug on a valid file can be
+            # told apart from a malformed upload.
+            logger.warning("Rejected unreadable PDF upload", exc_info=exc)
+            raise ValidationException("Uploaded PDF could not be read") from exc
+
+        return "\n\n".join(
+            f"[Page {page_num + 1}]\n{text}"
+            for page_num, text in enumerate(page_texts)
+            if text and text.strip()
+        )
 
 
 class TextProcessor:
@@ -58,7 +110,19 @@ class JSONProcessor:
     async def extract_text(self, content: bytes) -> str:
         import json
 
-        data = json.loads(content.decode("utf-8"))
+        try:
+            decoded_content = content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValidationException("JSON uploads must be UTF-8 encoded") from exc
+
+        if not decoded_content.strip():
+            return ""
+
+        try:
+            data = json.loads(decoded_content)
+        except json.JSONDecodeError as exc:
+            raise ValidationException("Uploaded JSON is invalid") from exc
+
         # Convert JSON to readable text format
         return json.dumps(data, ensure_ascii=False)
 
@@ -209,7 +273,7 @@ async def process_file_uploads_for_messages(
             created_at=created_at,
         )
 
-        # Store file metadata separately to add to internal_metadata later
+        # Written to the message's internal_metadata with its insert
         file_metadata = {
             "file_id": file_id,
             "filename": file.filename,

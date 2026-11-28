@@ -10,10 +10,10 @@ from typing import ClassVar
 
 from pydantic import Field
 
-from src.telemetry.events.base import BaseEvent
+from src.telemetry.events.base import BaseEvent, CustomInstructionsFields
 
 
-class DialecticCompletedEvent(BaseEvent):
+class DialecticCompletedEvent(BaseEvent, CustomInstructionsFields):
     """Emitted when a dialectic (chat) query completes.
 
     Dialectic queries answer questions about peers by gathering context
@@ -25,11 +25,11 @@ class DialecticCompletedEvent(BaseEvent):
     """
 
     _event_type: ClassVar[str] = "dialectic.completed"
-    _schema_version: ClassVar[int] = 1
+    _schema_version: ClassVar[int] = 2
     _category: ClassVar[str] = "dialectic"
 
     # Run identification (for correlating with iteration/tool events)
-    run_id: str = Field(..., description="8-char UUID prefix for run correlation")
+    run_id: str = Field(..., description="Nanoid for run correlation")
 
     # Workspace context
     workspace_name: str = Field(..., description="Workspace name")
@@ -65,6 +65,30 @@ class DialecticCompletedEvent(BaseEvent):
     )
     cache_creation_tokens: int = Field(
         default=0, description="Tokens written to prompt cache"
+    )
+
+    # Cap hit flag
+    hit_input_token_cap: bool = Field(
+        default=False,
+        description=(
+            "True when an iteration's input exceeded "
+            "settings.DIALECTIC.MAX_INPUT_TOKENS. Token-based — fires for the "
+            "single-oversized-message case too, not just message-list shrinkage."
+        ),
+    )
+
+    # Tool-loop budget (shared with dialectic.completed)
+    hit_iteration_limit: bool = Field(
+        default=False,
+        description="True when the tool loop ran out of iterations and made its final call without a natural stop.",
+    )
+    iteration_limit: int | None = Field(
+        default=None,
+        description="Tool-iteration limit this run was given.",
+    )
+    budget_line_enabled: bool = Field(
+        default=False,
+        description="True when the model was shown how many tool calls it had left.",
     )
 
     def get_resource_id(self) -> str:

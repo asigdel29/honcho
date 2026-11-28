@@ -1,6 +1,6 @@
 # Honcho TypeScript SDK
 
-A high-level, ergonomic TypeScript SDK for the Honcho conversational memory platform. This library wraps [honcho-node-core](../honcho-node-core) to provide a user-friendly, Pythonic API for managing peers, sessions, and conversational context.
+A high-level, ergonomic TypeScript SDK for the Honcho conversational memory platform. Provides a user-friendly API for managing peers, sessions, and conversational context.
 
 ## Installation
 
@@ -15,16 +15,16 @@ import { Honcho } from "@honcho-ai/sdk";
 
 const honcho = new Honcho({
   apiKey: process.env.HONCHO_API_KEY,
-  baseUrl: "http://localhost:8000",
+  baseURL: "http://localhost:8000",
   workspaceId: "test",
 });
 
-const assistant = honcho.peer("bob");
-const alice = honcho.peer("alice");
+const assistant = await honcho.peer("bob");
+const alice = await honcho.peer("alice");
 
-await honcho.getPeers();
+await honcho.peers();
 
-const session = honcho.session("session_1");
+const session = await honcho.session("session_1");
 await session.addPeers([alice, assistant]);
 
 await session.addMessages([
@@ -48,9 +48,9 @@ bun run typecheck
 
 ### Testing
 
-Tests for the SDK live in `tests/` at the monorepo root and are run via pytest, which orchestrates a test server. Do not run `bun test` directly.
+The tests in `__tests__/` run against a real Honcho server. `bun run test` starts a throwaway one (a fresh database on the Postgres named by `DB_CONNECTION_URI`, the API, and the mock LLM provider), runs `bun test` against it, and tears it down. Bare `bun test` has no server to talk to.
 
 ```bash
-# From the monorepo root
-uv run pytest tests/ -k typescript
+bun run test              # whole suite
+bun run test peer.test    # bun test args pass through
 ```

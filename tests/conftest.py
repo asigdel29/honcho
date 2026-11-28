@@ -1,19 +1,29 @@
+import asyncio
+import contextlib
+import datetime
 import logging
+import os
+import re
+import time
+import uuid
 from collections.abc import AsyncGenerator, Callable
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import jwt
 import pytest
 import pytest_asyncio
-from cashews.backends.interface import ControlMixin
+import sentry_sdk
+import tiktoken
+from alembic import command
+from alembic.config import Config
 from cashews.picklers import PicklerType
-from fakeredis import FakeAsyncRedis
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from nanoid import generate as generate_nanoid
-from sqlalchemy import text
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import (
@@ -25,18 +35,36 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy_utils import (
     create_database,  # pyright: ignore[reportUnknownVariableType]
     database_exists,  # pyright: ignore[reportUnknownVariableType]
-    drop_database,  # pyright: ignore[reportUnknownVariableType]
 )
 
 from src import models
 from src.cache.client import cache
 from src.config import settings
-from src.db import Base
-from src.dependencies import get_db
+from src.db import (
+    Base,
+    ReadSessionLocal,
+    ServiceReadSessionLocal,
+    ServiceSessionLocal,
+    SessionLocal,
+)
+from src.dependencies import get_db, get_read_db
 from src.exceptions import HonchoException
-from src.main import app
 from src.models import Peer, Workspace
 from src.security import JWTParams, create_admin_jwt, create_jwt
+
+# Disable Langfuse for the whole suite before importing src.main so mocked test calls
+# never register the exporter against a configured Langfuse backend. Tests that
+# exercise Langfuse patch settings.LANGFUSE_PUBLIC_KEY themselves.
+settings.LANGFUSE_PUBLIC_KEY = None
+
+from src.main import app  # noqa: E402
+
+# Every tiktoken encoding src/ loads. tiktoken downloads an encoding on first use,
+# and conftest runs before pytest-socket blocks non-loopback sockets, so loading
+# them here keeps tests that load one lazily from failing on a cold cache (CI).
+TIKTOKEN_ENCODINGS = ("cl100k_base", "o200k_base")
+for _encoding_name in TIKTOKEN_ENCODINGS:
+    tiktoken.get_encoding(_encoding_name)
 
 
 # Create a custom handler that doesn't get closed prematurely
@@ -67,12 +95,86 @@ DB_URI = (
 )
 CONNECTION_URI = make_url(DB_URI)
 
+# Repo paths for building the test schema via the real migrations (see db_engine).
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_ALEMBIC_INI = _REPO_ROOT / "alembic.ini"
+_MIGRATIONS_DIR = _REPO_ROOT / "migrations"
+
+
+class _UntouchableEngine:
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(
+            f"validator touched the engine ({name!r}) when it should have been a no-op"
+        )
+
+
+def untouchable_engine() -> AsyncEngine:
+    """An engine stand-in for validators that must not reach the database.
+
+    Any attribute access — ``connect``, ``begin``, anything — fails the test, so a
+    validator that is supposed to be a no-op is proven not to open a connection.
+    Typed as ``AsyncEngine`` so call sites read like the real thing; the object
+    shares no structure with it, hence the cast through ``object``.
+    """
+    return cast(AsyncEngine, cast(object, _UntouchableEngine()))
+
+
 _RUNTIME_MOCK_TEST_BLOCKLIST_PREFIXES = (
     # Benchmarks and migration tests have their own execution/runtime constraints.
     "tests/bench/",
     "tests/alembic/",
     "tests/unified/",
+    "tests/live_llm/",
+    # Pure llm unit tests should stay isolated from the broader app/runtime fixtures.
+    "tests/llm/",
+    # Settings validation only; no database or provider calls.
+    "tests/test_config.py",
+    "tests/test_pytest_configuration.py",
+    # LLM transport tests mock providers directly and don't need database/runtime setup.
+    "tests/utils/test_length_finish_reason.py",
+    "tests/utils/test_clients.py",
+    # Session-scope SQL shape — asserts on compiled statements, never executes one.
+    "tests/crud/test_session_scope_clauses.py",
+    # Pure prompt-rendering tests — string assembly only, no DB needed.
+    "tests/deriver/test_prompts.py",
+    "tests/utils/test_custom_instructions_prompts.py",
+    # Graph rows to columns to an Arrow stream — no DB needed.
+    "tests/utils/test_graph_arrow.py",
+    # Pure JWT scope tests — operate on src.security directly, no DB needed.
+    "tests/test_security.py",
+    "tests/test_generate_jwt_script.py",
+    # Own-runtime RLS test: stands up its own database, applies the cloud RLS
+    # policies, and drives raw SQL under SET ROLE. It needs neither the shared
+    # db_engine nor the app-runtime mocks.
+    "tests/integration/test_rls_isolation.py",
+    # The mock provider is a standalone ASGI app with no database or LLM of its
+    # own; the runtime mocks would patch the very seams it exists to replace.
+    "tests/mock_provider/",
 )
+
+_DB_FREE_TEST_PREFIXES = (
+    "tests/llm/",
+    "tests/live_llm/",
+    "tests/test_config.py",
+    "tests/test_pytest_configuration.py",
+    "tests/utils/test_length_finish_reason.py",
+    "tests/utils/test_clients.py",
+    "tests/crud/test_session_scope_clauses.py",
+    "tests/deriver/test_prompts.py",
+    "tests/utils/test_custom_instructions_prompts.py",
+    "tests/utils/test_graph_arrow.py",
+    "tests/test_security.py",
+    "tests/test_generate_jwt_script.py",
+    "tests/mock_provider/",
+)
+
+_LIVE_LLM_MARKER = "live_llm"
+_LIVE_LLM_SKIP_REASON = "live LLM tests are disabled; pass --live-llm to run them"
+
+# Property tests double the suite's wall time, so the pre-push hook skips them
+# and CI opts in. Their bugs stay covered by regression tests in tests/routes/.
+_FUZZ_TEST_PREFIX = "tests/property/"
+_FUZZ_SKIP_REASON = "property tests are disabled; pass --fuzz to run them"
 
 
 def _requires_runtime_mocks(nodeid: str) -> bool:
@@ -87,11 +189,213 @@ def _get_nodeid(request: pytest.FixtureRequest) -> str:
     return nodeid if isinstance(nodeid, str) else ""
 
 
-def _get_test_db_url(worker_id: str) -> URL:
-    """Get a worker-specific test database URL for pytest-xdist parallelism."""
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--live-llm",
+        action="store_true",
+        default=False,
+        help="Run opt-in live LLM integration tests that call provider APIs.",
+    )
+    parser.addoption(
+        "--fuzz",
+        action="store_true",
+        default=False,
+        help="Run the property-based API fuzzers in tests/property/.",
+    )
 
-    db_name = "test_db" if worker_id == "master" else f"test_db_{worker_id}"
-    return CONNECTION_URI.set(database=db_name)
+
+def pytest_collection_modifyitems(
+    config: pytest.Config,
+    items: list[pytest.Item],
+) -> None:
+    run_live = config.getoption("--live-llm")
+    run_fuzz = config.getoption("--fuzz")
+    skip_live = pytest.mark.skip(reason=_LIVE_LLM_SKIP_REASON)
+    skip_fuzz = pytest.mark.skip(reason=_FUZZ_SKIP_REASON)
+    for item in items:
+        if _LIVE_LLM_MARKER in item.keywords:
+            # The suite blocks non-loopback sockets (pytest-socket, see addopts)
+            item.add_marker(pytest.mark.enable_socket if run_live else skip_live)
+        if not run_fuzz and item.nodeid.startswith(_FUZZ_TEST_PREFIX):
+            item.add_marker(skip_fuzz)
+
+
+_RUN_ID_ENV_VAR = "HONCHO_TEST_RUN_ID"
+_RUN_ID_TIME_FORMAT = "%Y%m%d%H%M%S"
+
+# Only a database whose name carries a run-id timestamp this old is swept. Long
+# enough that no live suite is ever this stale, short enough that a leak from the
+# morning is gone by the afternoon.
+_STALE_DB_AGE_SECONDS = 2 * 60 * 60
+
+# test_db_<14-digit timestamp>_<4 hex>[_tag][_gwN] -- only names _get_test_db_url
+# minted (the tag is a fixture's own throwaway database, e.g. "fresh"). A pinned
+# HONCHO_TEST_RUN_ID deliberately won't match, so it's never swept.
+_SWEEPABLE_DB_NAME = re.compile(
+    r"^test_db_(\d{14})_[0-9a-f]{4}(?:_[a-z]+)?(?:_gw\d+)?$"
+)
+
+
+_DUMMY_PROVIDER_API_KEY = "test-key-not-a-real-credential"
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Per-run setup: run id, placeholder provider keys, and the DB preflight.
+
+    The run id keeps this run's databases apart from any other run's. The xdist
+    controller runs this first and its workers inherit its environment, so
+    `setdefault` gives every worker in a run the same id. Set the env var
+    yourself to pin a stable name. The id leads with a sortable local-time
+    timestamp so leaked databases can be aged out (see
+    `_sweep_stale_test_databases`).
+
+    Provider API keys are replaced with a placeholder unless --live-llm is set,
+    so results don't depend on which keys are in the environment.
+    """
+
+    os.environ.setdefault(
+        _RUN_ID_ENV_VAR,
+        f"{time.strftime(_RUN_ID_TIME_FORMAT)}_{uuid.uuid4().hex[:4]}",
+    )
+
+    if not config.getoption("--live-llm"):
+        settings.LLM.ANTHROPIC_API_KEY = _DUMMY_PROVIDER_API_KEY
+        settings.LLM.OPENAI_API_KEY = _DUMMY_PROVIDER_API_KEY
+        settings.LLM.GEMINI_API_KEY = _DUMMY_PROVIDER_API_KEY
+
+    # Workers inherit the controller's env and would each redo this.
+    if os.environ.get("PYTEST_XDIST_WORKER") is None:
+        if not (
+            config.option.collectonly
+            or config.option.help
+            or config.option.showfixtures
+            or config.option.markers
+            or _only_db_free_tests_selected(config)
+        ):
+            _check_test_database_reachable()
+        _sweep_stale_test_databases()
+
+
+def _only_db_free_tests_selected(config: pytest.Config) -> bool:
+    """Whether every path on the command line is under a DB-free test prefix."""
+
+    if not config.args:
+        return False
+    for arg in config.args:
+        path = arg.split("::", 1)[0]
+        relative = os.path.relpath(os.path.abspath(path), config.rootpath)
+        relative = relative.replace(os.sep, "/")
+        if os.path.isdir(path):
+            relative += "/"
+        if not relative.startswith(_DB_FREE_TEST_PREFIXES):
+            return False
+    return True
+
+
+def _check_test_database_reachable() -> None:
+    """Abort the run with one clear error when the test Postgres is unreachable."""
+
+    url = CONNECTION_URI.set(database="postgres")
+    engine = create_engine(url, connect_args={"connect_timeout": 5})
+    try:
+        with engine.connect():
+            pass
+    except OperationalError as e:
+        reason = str(e.orig or e).strip().splitlines()[0]
+        raise pytest.UsageError(
+            "Cannot connect to the test Postgres at "
+            + f"{url.render_as_string(hide_password=True)}: {reason}\n"
+            + "Set DB_CONNECTION_URI to a Postgres server with pgvector."
+        ) from None
+    finally:
+        engine.dispose()
+
+
+def _get_test_db_url(worker_id: str, *, tag: str | None = None) -> URL:
+    """Get a worker-specific test database URL for pytest-xdist parallelism.
+
+    `tag` names a fixture's own throwaway database alongside the suite one (same
+    run id and worker suffix, so it is swept by the same rule if a run dies).
+    """
+
+    run_id = os.environ.get(_RUN_ID_ENV_VAR, "local")
+    tagged = f"_{tag}" if tag else ""
+    suffix = "" if worker_id == "master" else f"_{worker_id}"
+    return CONNECTION_URI.set(database=f"test_db_{run_id}{tagged}{suffix}")
+
+
+def _drop_database(db_url: URL) -> None:
+    """Drop a test database, evicting any connections still holding it open.
+
+    WITH (FORCE) (pg13+) is what makes this reliable: a pooled connection that
+    outlives engine disposal, or an xdist worker killed mid-query, otherwise
+    leaves the drop failing with "database is being accessed by other users".
+    """
+
+    name = db_url.database
+    if not name:
+        return
+
+    # Maintenance connection: you cannot drop the database you're connected to.
+    engine = create_engine(
+        db_url.set(database="postgres"), isolation_level="AUTOCOMMIT"
+    )
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+    finally:
+        engine.dispose()
+
+
+def _sweep_stale_test_databases() -> None:
+    """Reclaim test databases left behind by runs that died before teardown.
+
+    A run killed by SIGKILL, an IDE stop button, an OOM'd worker or `-x` on a hang
+    never reaches the `db_engine` teardown, and since every run mints its own
+    database name nothing later reuses (and thus cleans) it.
+
+    Two guards keep this from touching a suite that is currently running, which is
+    the whole point of per-run names:
+
+    - the run-id timestamp in the name must be older than `_STALE_DB_AGE_SECONDS`
+    - the database must have no backends connected to it right now
+
+    Each covers the other's blind spot: the age check is immune to the race where
+    a database has been created but its first worker hasn't connected yet, and the
+    connection check catches a genuinely long-running suite. Failure to sweep is
+    logged and ignored -- it must never fail a test session.
+    """
+
+    cutoff = time.strftime(
+        _RUN_ID_TIME_FORMAT, time.localtime(time.time() - _STALE_DB_AGE_SECONDS)
+    )
+
+    try:
+        engine = create_engine(
+            CONNECTION_URI.set(database="postgres"), isolation_level="AUTOCOMMIT"
+        )
+        try:
+            with engine.connect() as conn:
+                names = [
+                    row[0]
+                    for row in conn.exec_driver_sql(
+                        "SELECT datname FROM pg_database d "
+                        + "WHERE NOT EXISTS ("
+                        + "  SELECT 1 FROM pg_stat_activity WHERE datname = d.datname"
+                        + ")"
+                    )
+                ]
+        finally:
+            engine.dispose()
+
+        for name in names:
+            match = _SWEEPABLE_DB_NAME.match(name)
+            if match is None or match.group(1) >= cutoff:
+                continue
+            logger.info(f"Dropping stale test database: {name}")
+            _drop_database(CONNECTION_URI.set(database=name))
+    except Exception as e:
+        logger.warning(f"Could not sweep stale test databases: {e}")
 
 
 # Test API authorization - no longer needed as module-level constants
@@ -129,17 +433,23 @@ async def setup_test_database(db_url: URL):
     Returns:
         engine: SQLAlchemy engine
     """
-    engine = create_async_engine(str(db_url), echo=False)
+    engine = create_async_engine(db_url, echo=False)
     async with engine.connect() as conn:
         try:
-            logger.info("Attempting to create pgvector extension...")
+            logger.info(
+                "Attempting to create pgvector, pg_trgm and btree_gin extensions..."
+            )
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS btree_gin"))
             await conn.commit()
-            logger.info("pgvector extension created successfully.")
+            logger.info(
+                "pgvector, pg_trgm and btree_gin extensions created successfully."
+            )
         except ProgrammingError as e:
             logger.error(f"ProgrammingError: {e}")
             raise RuntimeError(
-                "Failed to create pgvector extension. Make sure it's installed on the PostgreSQL server."
+                "Failed to create pgvector/pg_trgm/btree_gin extensions. Make sure they're installed on the PostgreSQL server."
             ) from e
         except OperationalError as e:
             logger.error(f"OperationalError: {e}")
@@ -152,22 +462,49 @@ async def setup_test_database(db_url: URL):
     return engine
 
 
-async def _truncate_all_tables(engine: AsyncEngine) -> None:
-    """Remove all data from every mapped table while resetting identities."""
+async def _clear_all_tables(engine: AsyncEngine) -> None:
+    """Remove all data from every mapped table between tests.
+
+    Uses DELETE rather than TRUNCATE: TRUNCATE rewrites the relfilenode of every
+    table and index it touches, so it costs a flat ~33ms for this schema's 11
+    tables / 41 indexes no matter how few rows a test actually wrote. DELETE of
+    the same (near-empty) tables, batched into one round trip, is ~3ms. Tables go
+    in reverse dependency order so foreign keys are satisfied without CASCADE.
+
+    This does not reset identity sequences, so tests must not assert on absolute
+    generated id values -- compare against the ids the test itself created.
+    """
 
     table_names: list[str] = []
-    for table in Base.metadata.sorted_tables:
-        if table.schema:
-            table_names.append(f'"{table.schema}"."{table.name}"')
-        else:
-            table_names.append(f'"{table.name}"')
+    tenants_name: str | None = None
+    for table in reversed(Base.metadata.sorted_tables):
+        quoted = (
+            f'"{table.schema}"."{table.name}"' if table.schema else f'"{table.name}"'
+        )
+        # Preserve the tenants table: the migration seeds the DEFAULT_TENANT_ID row
+        # that every tenant-scoped row FKs to, and it must survive between tests.
+        if table.name == "tenants":
+            tenants_name = quoted
+            continue
+        table_names.append(quoted)
 
     if not table_names:
         return
 
-    joined_names = ", ".join(table_names)
+    statement = "; ".join(f"DELETE FROM {name}" for name in table_names)
+    if tenants_name is not None:
+        # region ai
+        # The preserved tenants rows still carry per-test mutable state: a pause
+        # one test set must not exclude that tenant from another test's claim,
+        # and a vector_correlation_id one test set must not collide, under the
+        # key's unique index, with the same literal key in a later test.
+        # endregion
+        statement += (
+            f"; UPDATE {tenants_name} "
+            + "SET derivation_paused = false, vector_correlation_id = NULL"
+        )
     async with engine.begin() as conn:
-        await conn.execute(text(f"TRUNCATE {joined_names} RESTART IDENTITY CASCADE"))
+        await conn.exec_driver_sql(statement)
 
 
 @pytest_asyncio.fixture(scope="session")
@@ -185,15 +522,47 @@ async def db_engine(worker_id: str):
     for table in Base.metadata.tables.values():
         table.schema = "public"
 
-    # Drop all tables first to ensure clean state
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-        # Then create all tables with current models
-        await conn.run_sync(Base.metadata.create_all)
+    # Build the schema via the real migrations, NOT create_all: the models
+    # declare HASH(tenant_id) partitioning, so create_all emits partitioned parents
+    # with zero partitions and every insert fails. `alembic upgrade head` builds the
+    # non-partitioned schema a self-hoster actually runs, and seeds the
+    # DEFAULT_TENANT_ID tenant every tenant-scoped row FKs to. Render the URL with
+    # its password (str(URL) masks it as '***', which then fails auth at migrate).
+    db_url_str = test_db_url.render_as_string(hide_password=False)
+    previous_uri = settings.DB.CONNECTION_URI
+    previous_owner_uri = settings.DB.OWNER_CONNECTION_URI
+    settings.DB.CONNECTION_URI = db_url_str  # env.py reads the migration URL from here
+    settings.DB.OWNER_CONNECTION_URI = None
+    try:
+        alembic_cfg = Config(str(_ALEMBIC_INI))
+        alembic_cfg.set_main_option("script_location", str(_MIGRATIONS_DIR))
+        alembic_cfg.set_main_option("sqlalchemy.url", db_url_str)
+        await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
+    finally:
+        settings.DB.CONNECTION_URI = previous_uri
+        settings.DB.OWNER_CONNECTION_URI = previous_owner_uri
+
+    # The app's own sessionmakers (tracked_db, workers) use this database too,
+    # with the read-only one in AUTOCOMMIT as in production.
+    # The cross-tenant service factories (service_db) too: flag-off they are the
+    # same single engine in production, and the test database has no RLS.
+    app_bind = SessionLocal.kw["bind"]
+    app_read_bind = ReadSessionLocal.kw["bind"]
+    service_bind = ServiceSessionLocal.kw["bind"]
+    service_read_bind = ServiceReadSessionLocal.kw["bind"]
+    autocommit_engine = engine.execution_options(isolation_level="AUTOCOMMIT")
+    SessionLocal.configure(bind=engine)
+    ReadSessionLocal.configure(bind=autocommit_engine)
+    ServiceSessionLocal.configure(bind=engine)
+    ServiceReadSessionLocal.configure(bind=autocommit_engine)
 
     try:
         yield engine
     finally:
+        SessionLocal.configure(bind=app_bind)
+        ReadSessionLocal.configure(bind=app_read_bind)
+        ServiceSessionLocal.configure(bind=service_bind)
+        ServiceReadSessionLocal.configure(bind=service_read_bind)
         await engine.dispose()
 
         # Restore original schema
@@ -201,7 +570,7 @@ async def db_engine(worker_id: str):
         for table in Base.metadata.tables.values():
             table.schema = original_schema
 
-        drop_database(test_db_url)
+        _drop_database(test_db_url)
 
 
 @pytest_asyncio.fixture(scope="function")
@@ -215,59 +584,37 @@ async def db_session(db_engine: AsyncEngine):
             finally:
                 await session.rollback()
     finally:
-        await _truncate_all_tables(db_engine)
+        await _clear_all_tables(db_engine)
 
 
 @pytest_asyncio.fixture(scope="session")
 async def fake_cache_session():
-    """Set up fakeredis for caching once per test session."""
+    """Set up a taskless in-memory cache once per test session.
+
+    Cashews' normal memory backend starts a periodic expiry task on whichever
+    event loop first uses it. Tests use both pytest-asyncio loops and TestClient
+    portal loops, so that task can be cancelled when its originating loop closes
+    and then leak a CancelledError into the next app startup. Disabling the
+    periodic sweep keeps the backend loop-agnostic; expired entries are still
+    discarded lazily when read.
+    """
     # Store original settings
     original_enabled = settings.CACHE.ENABLED
     original_url = settings.CACHE.URL
 
-    # Create a fake redis instance that persists for the session
-    fake_redis = FakeAsyncRedis(decode_responses=True)
-
-    # Patch redis creation to use fakeredis
-    # Cashews uses redis.asyncio.from_url to create connections
-    def fake_redis_from_url(*_args: Any, **_kwargs: Any):
-        return fake_redis
-
-    # Patch the cashews backend's _disable property to avoid ContextVar issues
-    # This works around cashews' ContextVar not being properly initialized in TestClient context
-
-    original_disable_property = ControlMixin._disable  # pyright: ignore[reportPrivateUsage]
-
-    @property  # type: ignore
-    def patched_disable_property(self):  # pyright: ignore
-        try:
-            return original_disable_property.fget(self)  # pyright: ignore[reportOptionalCall]
-        except LookupError:
-            # Return empty set as default if ContextVar not set in current context
-            return set()  # pyright: ignore
-
-    # Start patching
-    redis_patch = patch("redis.asyncio.from_url", fake_redis_from_url)
-    redis_patch.start()
-    ControlMixin._disable = patched_disable_property  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
-
     try:
-        # Enable caching and set URL for tests
+        # Use the same backend from pytest-asyncio and TestClient event loops.
         settings.CACHE.ENABLED = True
-        settings.CACHE.URL = "redis://fake-redis:6379/0"
-
-        # Setup cache for tests that don't use TestClient (direct CRUD tests)
-        # For TestClient tests, the app's lifespan handler will also call cache.setup()
-        # The ContextVar patch above handles any context issues
+        settings.CACHE.URL = "mem://?check_interval=0"
         cache.setup(
-            "redis://fake-redis:6379/0", pickle_type=PicklerType.SQLALCHEMY, enable=True
+            settings.CACHE.URL,
+            pickle_type=PicklerType.SQLALCHEMY,
+            enable=True,
         )
 
-        yield fake_redis
+        yield cache
     finally:
-        # Stop the patches
-        redis_patch.stop()
-        ControlMixin._disable = original_disable_property  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+        await cache.close()
 
         # Restore original settings
         settings.CACHE.ENABLED = original_enabled
@@ -275,21 +622,22 @@ async def fake_cache_session():
 
 
 @pytest_asyncio.fixture(scope="function", autouse=True)
-async def fake_cache(fake_cache_session: FakeAsyncRedis):
+async def fake_cache(fake_cache_session: Any):  # pyright: ignore[reportUnusedParameter]
     """Clear cache between tests."""
     # Clear cache before each test
-    await fake_cache_session.flushall()  # pyright: ignore[reportUnknownMemberType]
+    await cache.clear()
 
     yield cache
 
     # Clear cache after each test
-    await fake_cache_session.flushall()  # pyright: ignore[reportUnknownMemberType]
+    await cache.clear()
 
 
 @pytest.fixture(scope="function")
 async def client(
     db_session: AsyncSession,
-    fake_cache_session: FakeAsyncRedis,  # pyright: ignore[reportUnusedParameter]
+    fake_cache_session: Any,  # pyright: ignore[reportUnusedParameter]
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncGenerator[TestClient, Any]:
     """Create a FastAPI TestClient for the scope of a single test function"""
 
@@ -307,6 +655,37 @@ async def client(
         yield db_session
 
     app.dependency_overrides[get_db] = override_get_db
+    # Read-only routes use get_read_db (AUTOCOMMIT engine) in production; in
+    # tests they must see the same per-test database/session as writes, both
+    # for isolation and so data written by a test is visible to its reads.
+    app.dependency_overrides[get_read_db] = override_get_db
+
+    # No-op the startup embedding-schema and queue_item_batches-trigger
+    # validators inside the lifespan. The global `engine` they would inspect
+    # points to a DB that isn't migrated in CI (per-worker test DBs are
+    # migrated separately by db_engine), and we don't want a validator to
+    # dispose the test engine via the lifespan finally block either. Both have
+    # dedicated coverage in tests/startup/ against db_engine directly.
+    async def _skip_validate(_engine: object) -> None:
+        return None
+
+    monkeypatch.setattr("src.main.validate_embedding_schema", _skip_validate)
+    monkeypatch.setattr("src.main.validate_queue_item_batches", _skip_validate)
+
+    # fastapi_pagination's lifespan wrapper regenerates and re-patches the whole
+    # OpenAPI schema on every startup once `app.openapi_schema` is cached (~80ms).
+    # Production starts once; this fixture starts the app per test, so after any
+    # test fetches /openapi.json every later client would pay it. Drop the cache
+    # so startup stays cheap; a test that needs the schema regenerates it.
+    app.openapi_schema = None
+
+    # fastapi_pagination's lifespan wrapper regenerates and re-patches the whole
+    # OpenAPI schema on every startup once `app.openapi_schema` is cached (~80ms).
+    # Production starts once; this fixture starts the app per test, so after any
+    # test fetches /openapi.json every later client would pay it. Drop the cache
+    # so startup stays cheap; a test that needs the schema regenerates it.
+    app.openapi_schema = None
+
     with TestClient(app) as c:
         if settings.AUTH.USE_AUTH:
             # give the test client the admin JWT
@@ -372,10 +751,99 @@ async def sample_data(
     db_session.add(test_peer)
 
     # Commit so data is visible to independent tracked_db sessions.
-    # _truncate_all_tables handles cleanup between tests.
+    # _clear_all_tables handles cleanup between tests.
     await db_session.commit()
 
     yield test_workspace, test_peer
+
+
+@pytest_asyncio.fixture
+async def auto_data(
+    db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
+) -> tuple[Workspace, Peer]:
+    """`sample_data` with its workspace made an auto workspace, which ingest needs."""
+    sample_data[0].auto_enabled_at = datetime.datetime.now(datetime.UTC)
+    await db_session.commit()
+    return sample_data
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _reset_fleet_cache():  # pyright: ignore[reportUnusedFunction]
+    """Drop the fleet coordination keys around each test.
+
+    Once an app startup has run init_cache, fleet_cache is a process-local store
+    that outlives the test. A poller lease left by one test (it lasts three poll
+    intervals) would make the next test's poller a follower that never measures.
+    """
+    from src.cache.client import fleet_cache
+
+    with contextlib.suppress(Exception):
+        await fleet_cache.clear()
+    yield
+    with contextlib.suppress(Exception):
+        await fleet_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_vector_namespace_cache():  # pyright: ignore[reportUnusedFunction]
+    """Drop every memoized tenant namespace prefix around each test.
+
+    The cache is process-global and never expires, so one test's resolved prefix
+    would otherwise satisfy or contradict another's assertion depending on run
+    order. Several modules outside tests/vector_store/ now resolve real prefixes,
+    so this belongs here rather than in any one of them.
+    """
+    from src.vector_store.tenant_namespace import reset_prefix_cache
+
+    reset_prefix_cache()
+    yield
+    reset_prefix_cache()
+
+
+@pytest.fixture(autouse=True)
+def _tenant_key_guard():  # pyright: ignore[reportUnusedFunction]
+    """Fail a test whose code looked up a tenant row by id without its tenant.
+
+    See tests/tenant_key_guard.py. With TENANT_KEY_GUARD_REPORT set to a path,
+    violations are appended there instead of failing the test.
+    """
+    from sqlalchemy import event
+    from sqlalchemy.orm import ORMExecuteState
+    from sqlalchemy.orm import Session as OrmSession
+
+    from tests.tenant_key_guard import Violation, find_violations
+
+    found: list[Violation] = []
+
+    def _inspect(state: ORMExecuteState) -> None:
+        found.extend(find_violations(state))
+
+    event.listen(OrmSession, "do_orm_execute", _inspect)
+    try:
+        yield
+    finally:
+        event.remove(OrmSession, "do_orm_execute", _inspect)
+    report = os.environ.get("TENANT_KEY_GUARD_REPORT")
+    if report:
+        with open(report, "a") as handle:
+            handle.writelines(f"{violation}\n" for violation in found)
+    elif found:
+        listing = "\n".join(sorted({str(violation) for violation in found}))
+        pytest.fail(f"tenant-key guard:\n{listing}")
+
+
+@pytest.fixture(autouse=True)
+def _reset_sentry_tenant_tag():  # pyright: ignore[reportUnusedFunction]
+    """Drop the Sentry tenant_id tag around each test.
+
+    Without a Sentry ASGI middleware scope, require_auth tags the process-wide
+    isolation scope, and sentry_sdk.isolation_scope() forks from it, so one
+    test's tenant would otherwise leak into another's assertions depending on
+    which tests share a worker.
+    """
+    sentry_sdk.get_isolation_scope().remove_tag("tenant_id")
+    yield
+    sentry_sdk.get_isolation_scope().remove_tag("tenant_id")
 
 
 @pytest.fixture(autouse=True)
@@ -402,6 +870,25 @@ def mock_langfuse():
                 logging.getLogger().removeHandler(handler)
 
 
+@pytest.fixture(autouse=True)
+def no_llm_retry_backoff(monkeypatch: pytest.MonkeyPatch):
+    """Retry LLM calls immediately instead of after the production backoff.
+
+    `honcho_llm_call` and the tool loop build `wait_exponential(min=4, max=10)`
+    at call time, so every test that exercises a retry otherwise sleeps at least
+    4s per attempt. Attempt counting and fallback selection are unaffected.
+    """
+    from tenacity import wait_none
+
+    from src.llm import api, tool_loop
+
+    def no_wait(**_kwargs: object) -> wait_none:
+        return wait_none()
+
+    monkeypatch.setattr(api, "wait_exponential", no_wait)
+    monkeypatch.setattr(tool_loop, "wait_exponential", no_wait)
+
+
 def _content_to_embedding(content: str) -> list[float]:
     """Generate a deterministic embedding from content hash.
 
@@ -412,9 +899,10 @@ def _content_to_embedding(content: str) -> list[float]:
 
     # Hash the content to get a deterministic seed
     content_hash = hashlib.sha256(content.encode()).digest()
-    # Use hash bytes to generate 1536 floats between -1 and 1
+    vector_dimensions = settings.EMBEDDING.VECTOR_DIMENSIONS
+    # Use hash bytes to generate deterministic floats between -1 and 1
     embedding: list[float] = []
-    for i in range(1536):
+    for i in range(vector_dimensions):
         # Use different bytes from hash (cycling through)
         byte_val = content_hash[i % len(content_hash)]
         # Normalize to [-1, 1] range
@@ -431,7 +919,17 @@ def mock_openai_embeddings(request: pytest.FixtureRequest):
 
     with (
         patch("src.embedding_client.embedding_client.embed") as mock_embed,
+        patch(
+            "src.embedding_client.embedding_client.simple_batch_embed"
+        ) as mock_simple_batch_embed,
+        patch(
+            "src.embedding_client.embedding_client.prepare_chunks"
+        ) as mock_prepare_chunks,
         patch("src.embedding_client.embedding_client.batch_embed") as mock_batch_embed,
+        patch(
+            "src.embedding_client.embedding_client.truncate_to_token_limit",
+            side_effect=lambda text: text,  # pyright: ignore[reportUnknownLambdaType]
+        ) as mock_truncate,
     ):
         # Mock the embed method to return content-dependent embedding
         def embed_side_effect(content: str) -> list[float]:
@@ -439,18 +937,39 @@ def mock_openai_embeddings(request: pytest.FixtureRequest):
 
         mock_embed.side_effect = embed_side_effect
 
+        async def mock_simple_batch_embed_func(
+            texts: list[str], **_kwargs: object
+        ) -> list[list[float]]:
+            return [_content_to_embedding(text) for text in texts]
+
+        mock_simple_batch_embed.side_effect = mock_simple_batch_embed_func
+
+        def mock_prepare_chunks_func(
+            id_resource_dict: dict[str, str],
+        ) -> dict[str, list[str]]:
+            # No real tokenizer in mocks: treat each input as a single chunk.
+            return {text_id: [text] for text_id, text in id_resource_dict.items()}
+
+        mock_prepare_chunks.side_effect = mock_prepare_chunks_func
+
         # Mock the batch_embed method to return content-dependent embeddings
         async def mock_batch_embed_func(
-            id_resource_dict: dict[str, tuple[str, list[int]]],
+            id_resource_dict: dict[str, str],
         ) -> dict[str, list[list[float]]]:
             return {
-                text_id: [_content_to_embedding(resource[0])]
-                for text_id, resource in id_resource_dict.items()
+                text_id: [_content_to_embedding(content)]
+                for text_id, content in id_resource_dict.items()
             }
 
         mock_batch_embed.side_effect = mock_batch_embed_func
 
-        yield {"embed": mock_embed, "batch_embed": mock_batch_embed}
+        yield {
+            "embed": mock_embed,
+            "simple_batch_embed": mock_simple_batch_embed,
+            "prepare_chunks": mock_prepare_chunks,
+            "batch_embed": mock_batch_embed,
+            "truncate_to_token_limit": mock_truncate,
+        }
 
 
 @pytest.fixture(autouse=True)
@@ -465,21 +984,18 @@ def mock_vector_store(request: pytest.FixtureRequest):
     from src.vector_store import (
         VectorQueryResult,
         VectorRecord,
-        VectorUpsertResult,
-        _hash_namespace_components,  # pyright: ignore[reportPrivateUsage]
+        _hash_namespace_components,
     )
 
     # Create a mock vector store that stores vectors in memory
     vector_storage: dict[str, dict[str, tuple[list[float], dict[str, Any]]]] = {}
 
-    async def mock_upsert_many(
-        namespace: str, vectors: list[VectorRecord]
-    ) -> VectorUpsertResult:
+    async def mock_upsert_many(namespace: str, vectors: list[VectorRecord]) -> None:
         if namespace not in vector_storage:
             vector_storage[namespace] = {}
         for vector in vectors:
             vector_storage[namespace][vector.id] = (vector.embedding, vector.metadata)
-        return VectorUpsertResult(ok=True)
+        return
 
     async def mock_query(
         namespace: str, embedding: list[float], **kwargs: Any
@@ -521,13 +1037,20 @@ def mock_vector_store(request: pytest.FixtureRequest):
     mock_vs.delete_many = AsyncMock(side_effect=mock_delete_many)
     mock_vs.delete_namespace = AsyncMock(side_effect=mock_delete_namespace)
 
-    def mock_get_vector_namespace(
+    async def mock_get_vector_namespace(
         namespace_type: str,
         workspace_name: str,
         observer: str | None = None,
         observed: str | None = None,
+        *,
+        prefix: str | None = None,
     ) -> str:
-        # Uses real hash function for consistency with production
+        # Uses real hash function for consistency with production. `prefix` is
+        # accepted (and ignored) because production call sites now pass it -- the
+        # cross-tenant background paths resolve it via prefix_for_tenant -- but this
+        # fixture keeps every test's namespace deterministically "honcho2345",
+        # independent of tenancy.
+        del prefix
         if namespace_type == "document":
             if observer is None or observed is None:
                 raise ValueError(
@@ -587,19 +1110,41 @@ def mock_llm_call_functions(request: pytest.FixtureRequest):
         patch(
             "src.routers.peers.agentic_chat_stream", side_effect=mock_stream
         ) as mock_agentic_chat_stream,
+        patch(
+            "src.routers.workspaces.workspace_chat", new_callable=AsyncMock
+        ) as mock_workspace_chat,
+        patch(
+            "src.routers.workspaces.workspace_chat_stream", side_effect=mock_stream
+        ) as mock_workspace_chat_stream,
     ):
         # Mock return values for different function types
         mock_short_summary.return_value = "Test short summary content"
         mock_long_summary.return_value = "Test long summary content"
 
-        # Mock agentic_chat to return a string (matching actual return type)
-        mock_agentic_chat.return_value = "Test dialectic response"
+        # Mock agentic_chat to return a string (matching actual return type).
+        # With a response_model (structured output) the real function returns
+        # a JSON string, so mirror that for SDK clients that parse content.
+        async def _agentic_chat_response(*_args: object, **kwargs: object) -> str:
+            if kwargs.get("response_model") is not None:
+                return "{}"
+            return "Test dialectic response"
+
+        mock_agentic_chat.side_effect = _agentic_chat_response
+
+        async def _workspace_chat_response(*_args: object, **kwargs: object) -> str:
+            if kwargs.get("response_model") is not None:
+                return "{}"
+            return "Test workspace chat response"
+
+        mock_workspace_chat.side_effect = _workspace_chat_response
 
         yield {
             "short_summary": mock_short_summary,
             "long_summary": mock_long_summary,
             "agentic_chat": mock_agentic_chat,
             "agentic_chat_stream": mock_agentic_chat_stream,
+            "workspace_chat": mock_workspace_chat,
+            "workspace_chat_stream": mock_workspace_chat_stream,
         }
 
 
@@ -670,10 +1215,10 @@ def mock_honcho_llm_call(request: pytest.FixtureRequest):
     # Patch the honcho_llm_call decorator to prevent actual LLM calls at module level
     original_decorator = None
     try:
-        import src.utils.clients
+        import src.llm
 
-        original_decorator = src.utils.clients.honcho_llm_call
-        src.utils.clients.honcho_llm_call = lambda *args, **kwargs: lambda func: func  # pyright: ignore[reportUnknownLambdaType]
+        original_decorator = src.llm.honcho_llm_call
+        src.llm.honcho_llm_call = lambda *args, **kwargs: lambda func: func  # pyright: ignore[reportUnknownLambdaType]
     except ImportError:
         pass
 
@@ -707,53 +1252,24 @@ def mock_honcho_llm_call(request: pytest.FixtureRequest):
 
         return mock_llm_decorator
 
-    with patch("src.utils.clients.honcho_llm_call", side_effect=decorator_factory):
+    with patch("src.llm.honcho_llm_call", side_effect=decorator_factory):
         yield decorator_factory
 
     # Restore the original decorator
     if original_decorator:
         try:
-            import src.utils.clients
+            import src.llm
 
-            src.utils.clients.honcho_llm_call = original_decorator
+            src.llm.honcho_llm_call = original_decorator
         except ImportError:
             pass
 
 
 @pytest.fixture(autouse=True)
-def mock_tracked_db(db_engine: AsyncEngine, request: pytest.FixtureRequest):
-    """Mock tracked_db to create fresh sessions per call.
-
-    Using a session factory instead of a shared session avoids asyncio lock
-    errors when multiple tracked_db calls run concurrently via asyncio.gather.
-    """
-    if not _requires_runtime_mocks(_get_nodeid(request)):
-        yield
-        return
-
-    from contextlib import asynccontextmanager
-
-    session_factory = async_sessionmaker(bind=db_engine, expire_on_commit=False)
-
-    @asynccontextmanager
-    async def mock_tracked_db_context(_: str | None = None):
-        async with session_factory() as session:
-            yield session
-
-    with (
-        patch("src.dependencies.tracked_db", mock_tracked_db_context),
-        patch("src.deriver.queue_manager.tracked_db", mock_tracked_db_context),
-        patch("src.deriver.consumer.tracked_db", mock_tracked_db_context),
-        patch("src.deriver.enqueue.tracked_db", mock_tracked_db_context),
-        patch("src.routers.peers.tracked_db", mock_tracked_db_context),
-        patch("src.crud.representation.tracked_db", mock_tracked_db_context),
-        patch("src.dreamer.orchestrator.tracked_db", mock_tracked_db_context),
-        patch("src.dreamer.dream_scheduler.tracked_db", mock_tracked_db_context),
-        patch("src.dialectic.chat.tracked_db", mock_tracked_db_context),
-        patch("src.utils.summarizer.tracked_db", mock_tracked_db_context),
-        patch("src.webhooks.events.tracked_db", mock_tracked_db_context),
-    ):
-        yield
+def use_test_database(request: pytest.FixtureRequest):
+    """Create the test database, which `db_engine` also binds the app's sessions to."""
+    if _requires_runtime_mocks(_get_nodeid(request)):
+        request.getfixturevalue("db_engine")
 
 
 @pytest.fixture(autouse=True)
@@ -781,6 +1297,7 @@ def mock_crud_collection_operations(request: pytest.FixtureRequest):
     from nanoid import generate as generate_nanoid
 
     from src import models
+    from src.utils.types import GetOrCreateResult
 
     async def mock_get_or_create_collection(
         _: AsyncSession,
@@ -795,7 +1312,7 @@ def mock_crud_collection_operations(request: pytest.FixtureRequest):
             workspace_name=workspace_name,
         )
         mock_collection.id = generate_nanoid()
-        return mock_collection
+        return GetOrCreateResult(mock_collection, created=False)
 
     with patch(
         "src.crud.get_or_create_collection",

@@ -5,45 +5,93 @@ This module contains simplified prompt templates focused only on observation ext
 NO peer card instructions, NO working representation - just extract observations.
 """
 
+import re
+from datetime import datetime
 from functools import cache
 from inspect import cleandoc as c
 
+from src.utils.formatting import custom_instructions_section
 from src.utils.tokens import estimate_tokens
+
+_MESSAGE_TAG = re.compile(r"<(?=/?message\b)", re.IGNORECASE)
+
+
+def format_deriver_message(
+    idx: int, peer: str, target: str, created_at: datetime, content: str
+) -> str:
+    """Wrap one batch message in a tag carrying its index, author, and target flag.
+
+    Peer ids are restricted to ``[a-zA-Z0-9_-]`` upstream, so only the content
+    can carry markup; any ``<message``/``</message`` inside it is neutralized so
+    a message cannot forge its own tag boundary.
+    """
+    is_target = "true" if peer == target else "false"
+    time_str = created_at.strftime("%Y-%m-%d %H:%M:%S")
+    safe_content = _MESSAGE_TAG.sub("&lt;", content)
+    return (
+        f'<message idx="{idx}" peer="{peer}" target="{is_target}" time="{time_str}">'
+        f"{safe_content}</message>"
+    )
+
+
+def _normalized_custom_instructions(custom_instructions: str | None) -> str | None:
+    """Return stripped custom instructions, if any."""
+    if custom_instructions is None:
+        return None
+
+    normalized = custom_instructions.strip()
+    return normalized or None
 
 
 def minimal_deriver_prompt(
     peer_id: str,
     messages: str,
+    custom_instructions: str | None = None,
 ) -> str:
     """
     Generate minimal prompt for fast observation extraction.
 
     Args:
         peer_id: The ID of the user being analyzed.
-        messages: All messages in the range (interleaving messages and new turns combined).
+        messages: Batch messages, each wrapped by ``format_deriver_message``.
 
     Returns:
         Formatted prompt string for observation extraction.
     """
+    instructions_section = custom_instructions_section(
+        custom_instructions,
+        note="These instructions apply to the target peer identified below.",
+    )
     return c(
         f"""
-Analyze messages from {peer_id} to extract **explicit atomic facts** about them.
+Analyze messages to extract **explicit atomic facts** about the target peer.
 
-[EXPLICIT] DEFINITION: Facts about {peer_id} that can be derived directly from their messages.
+[EXPLICIT] DEFINITION: Facts about the target peer that can be derived directly from their messages.
    - Transform statements into one or multiple conclusions
    - Each conclusion must be self-contained with enough context
-   - Use absolute dates/times when possible (e.g. "June 26, 2025" not "yesterday")
+   - Use absolute dates/times when possible, resolving relative references against the message `time` attribute
 
 RULES:
-- Properly attribute observations to the correct subject: if it is about {peer_id}, say so. If {peer_id} is referencing someone or something else, make that clear.
-- Observations should make sense on their own. Each observation will be used in the future to better understand {peer_id}.
-- Extract ALL observations from {peer_id} messages, using others as context.
-- Contextualize each observation sufficiently (e.g. "Ann is nervous about the job interview at the pharmacy" not just "Ann is nervous")
+- The target peer is the peer identified below under `Target peer:`.
+- A peer can be a human user, AI agent, bot, service, or other actor.
+- Each message is wrapped as `<message idx="N" peer="..." target="true|false" time="...">`. `target="true"` marks messages authored by the target peer; `target="false"` marks everyone else.
+- Extract ALL observations from `target="true"` messages. Use `target="false"` messages only as context to interpret them; never derive a fact about the target peer from what another peer said, did, or reported.
+- When the target peer answers a question or accepts a proposal from another peer ("yes", "the first one"), the details in that question or proposal count as stated by the target peer. A bare acknowledgement ("ok", "thanks") does not.
+- A batch may contain few or no `target="true"` messages, even when it holds many long messages from other peers (agent turns, tool output, system notices). In that case produce few or no conclusions.
+- For each observation, set `source_indices` to the `idx` values of the messages it rests on: the `target="true"` messages that state it, plus any `target="false"` message needed to interpret them (e.g. the question answered by "the first one"). Cite only messages that directly support the observation.
+- Do not record conversational mechanics (greeting, thanking, acknowledging, asking or answering a question) or anything true of nearly every participant.
+- Each conclusion states exactly one independent fact. Keep a fact's reason, purpose, tool, place, and qualifiers attached to it; they are part of the same fact. Split when a conclusion joins independent facts, or when a clause adds a new fact about a person or thing.
+- Do not emit two conclusions that state the same fact in different words.
+- Properly attribute observations to the correct subject. If the target peer is referencing someone or something else, make that clear.
+- Write each observation for a reader who knows only the peer id: identify other people and things by their relation to this peer, and leave no pronoun, "it", "there", or relative time unresolved.
+- Include only what is needed to identify who or what the observation is about and to state the fact. Do not add explanation or background.
 
-EXAMPLES:
-- EXPLICIT: "I just had my 25th birthday last Saturday" → "{peer_id} is 25 years old", "{peer_id}'s birthday is June 21st"
-- EXPLICIT: "I took my dog for a walk in NYC" → "{peer_id} has a dog", "{peer_id} lives in NYC"
-- EXPLICIT: "{peer_id} attended college" + general knowledge → "{peer_id} completed high school or equivalent"
+{instructions_section}
+
+Target peer:
+{peer_id}
+
+Write `{peer_id}` as the subject of every observation about this peer. Never write "the target peer" or "the user" in its place.
 
 Messages to analyze:
 <messages>
@@ -55,12 +103,26 @@ Messages to analyze:
 
 @cache
 def estimate_minimal_deriver_prompt_tokens() -> int:
-    """Estimate base prompt tokens (cached)."""
-    try:
-        prompt = minimal_deriver_prompt(
-            peer_id="",
-            messages="",
-        )
-        return estimate_tokens(prompt)
-    except Exception:
-        return 300
+    """Estimate the static minimal deriver prompt without custom instructions."""
+    prompt = minimal_deriver_prompt(
+        peer_id="",
+        messages="",
+        custom_instructions=None,
+    )
+    return estimate_tokens(prompt)
+
+
+def estimate_deriver_prompt_tokens(custom_instructions: str | None) -> int:
+    """Estimate minimal deriver prompt tokens, including custom instructions if present."""
+    normalized_custom_instructions = _normalized_custom_instructions(
+        custom_instructions
+    )
+    if normalized_custom_instructions is None:
+        return estimate_minimal_deriver_prompt_tokens()
+
+    prompt = minimal_deriver_prompt(
+        peer_id="",
+        messages="",
+        custom_instructions=normalized_custom_instructions,
+    )
+    return estimate_tokens(prompt)

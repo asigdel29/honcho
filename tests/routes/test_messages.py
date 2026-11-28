@@ -1,5 +1,6 @@
 import datetime
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,7 +8,9 @@ from nanoid import generate as generate_nanoid
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import models
+from src.config import settings
 from src.models import Peer, Workspace
+from src.security import JWTParams, create_jwt
 
 
 @pytest.mark.asyncio
@@ -44,6 +47,198 @@ async def test_create_message(
     assert message["session_id"] == test_session.name
     assert message["metadata"] == {"message_key": "message_value"}
     assert "id" in message
+
+
+@pytest.mark.asyncio
+async def test_create_message_with_special_token_strings(
+    client: TestClient, db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
+):
+    """Content quoting tokenizer special tokens is stored as plain text, not a 422."""
+    test_workspace, test_peer = sample_data
+    test_session = models.Session(
+        workspace_name=test_workspace.name, name=str(generate_nanoid())
+    )
+    db_session.add(test_session)
+    await db_session.commit()
+
+    content = "The model emitted <|endoftext|> right after <|fim_prefix|>."
+    url = f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages"
+
+    response = client.post(
+        url, json={"messages": [{"content": content, "peer_id": test_peer.name}]}
+    )
+    assert response.status_code == 201
+    created = response.json()[0]
+    assert created["content"] == content
+    assert created["token_count"] > 0
+
+    response = client.post(f"{url}/list", json={})
+    assert response.status_code == 200
+    assert [m["content"] for m in response.json()["items"]] == [content]
+
+
+@pytest.mark.asyncio
+async def test_create_message_schedules_immediate_embed(
+    client: TestClient, db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
+):
+    """Creating messages should schedule the immediate-embed background task with
+    the created messages' public ids."""
+    test_workspace, test_peer = sample_data
+    test_session = models.Session(
+        workspace_name=test_workspace.name, name=str(generate_nanoid())
+    )
+    db_session.add(test_session)
+    await db_session.commit()
+
+    with (
+        patch("src.config.settings.EMBED_MESSAGES", True),
+        patch.object(settings.EMBEDDING, "MAX_PENDING_EMBED_TASKS", 50),
+        patch(
+            "src.reconciler.embed_now.embed_messages_now", new=AsyncMock()
+        ) as mock_embed_now,
+    ):
+        response = client.post(
+            f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages",
+            json={"messages": [{"content": "hello", "peer_id": test_peer.name}]},
+        )
+    assert response.status_code == 201
+    public_id = response.json()[0]["id"]
+    mock_embed_now.assert_awaited_once_with([public_id], tenant_id=None)
+
+
+@pytest.mark.parametrize("upload", [False, True])
+@pytest.mark.asyncio
+async def test_create_message_hands_dream_cancellation_the_requests_tenant(
+    client: TestClient,
+    db_session: AsyncSession,
+    sample_data: tuple[Workspace, Peer],
+    upload: bool,
+):
+    """Both create routes read the tenant while the request is bound and pass it
+    to the dream-cancellation task, so the task never depends on the request's
+    binding still being in place when background tasks run."""
+    import io
+
+    test_workspace, test_peer = sample_data
+    test_session = models.Session(
+        workspace_name=test_workspace.name, name=str(generate_nanoid())
+    )
+    db_session.add(test_session)
+    await db_session.commit()
+    url = f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages"
+
+    with (
+        patch(
+            "src.routers.messages.tenant_context",
+            SimpleNamespace(get=lambda: "tenant-from-request"),
+        ),
+        patch(
+            "src.routers.messages.cancel_dreams_for_activity", new=AsyncMock()
+        ) as mock_cancel,
+    ):
+        if upload:
+            response = client.post(
+                f"{url}/upload",
+                files={"file": ("note.txt", io.BytesIO(b"hello"), "text/plain")},
+                data={"peer_id": test_peer.name},
+            )
+        else:
+            response = client.post(
+                url,
+                json={"messages": [{"content": "hello", "peer_id": test_peer.name}]},
+            )
+
+    assert response.status_code == 201
+    mock_cancel.assert_awaited_once()
+    assert mock_cancel.await_args is not None
+    assert mock_cancel.await_args.kwargs == {"tenant_id": "tenant-from-request"}
+
+
+@pytest.mark.asyncio
+async def test_create_message_skips_embed_when_disabled(
+    client: TestClient, db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
+):
+    """When EMBED_MESSAGES is disabled, the immediate-embed task is not scheduled."""
+    test_workspace, test_peer = sample_data
+    test_session = models.Session(
+        workspace_name=test_workspace.name, name=str(generate_nanoid())
+    )
+    db_session.add(test_session)
+    await db_session.commit()
+
+    with (
+        patch("src.config.settings.EMBED_MESSAGES", False),
+        patch(
+            "src.reconciler.embed_now.embed_messages_now", new=AsyncMock()
+        ) as mock_embed_now,
+    ):
+        response = client.post(
+            f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages",
+            json={"messages": [{"content": "hello", "peer_id": test_peer.name}]},
+        )
+    assert response.status_code == 201
+    mock_embed_now.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_message_defers_embed_when_saturated(
+    client: TestClient, db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
+):
+    """When the immediate-embed task cap is saturated, message creation still
+    succeeds and no embed task runs — rows stay pending for the reconciler."""
+    test_workspace, test_peer = sample_data
+    test_session = models.Session(
+        workspace_name=test_workspace.name, name=str(generate_nanoid())
+    )
+    db_session.add(test_session)
+    await db_session.commit()
+
+    with (
+        patch("src.config.settings.EMBED_MESSAGES", True),
+        patch.object(settings.EMBEDDING, "MAX_PENDING_EMBED_TASKS", 0),
+        patch(
+            "src.reconciler.embed_now.embed_messages_now", new=AsyncMock()
+        ) as mock_embed_now,
+    ):
+        response = client.post(
+            f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages",
+            json={"messages": [{"content": "hello", "peer_id": test_peer.name}]},
+        )
+    assert response.status_code == 201
+    mock_embed_now.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_file_upload_schedules_immediate_embed(
+    client: TestClient, db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
+):
+    """The file-upload path schedules the immediate-embed task with the created
+    messages' public ids, mirroring the session-message path."""
+    import io
+
+    test_workspace, test_peer = sample_data
+    test_session = models.Session(
+        workspace_name=test_workspace.name, name=str(generate_nanoid())
+    )
+    db_session.add(test_session)
+    await db_session.commit()
+
+    with (
+        patch("src.config.settings.EMBED_MESSAGES", True),
+        patch.object(settings.EMBEDDING, "MAX_PENDING_EMBED_TASKS", 50),
+        patch(
+            "src.reconciler.embed_now.embed_messages_now", new=AsyncMock()
+        ) as mock_embed_now,
+    ):
+        files = {"file": ("note.txt", io.BytesIO(b"hello world"), "text/plain")}
+        response = client.post(
+            f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages/upload",
+            files=files,
+            data={"peer_id": test_peer.name},
+        )
+    assert response.status_code == 201
+    expected_ids = [m["id"] for m in response.json()]
+    mock_embed_now.assert_awaited_once_with(expected_ids, tenant_id=None)
 
 
 @pytest.mark.asyncio
@@ -190,6 +385,96 @@ async def test_get_messages(
     assert data["items"][0]["peer_id"] == test_peer.name
     assert data["items"][0]["session_id"] == test_session.name
     assert data["items"][0]["metadata"] == {}
+
+
+@pytest.mark.asyncio
+async def test_member_peer_key_reads_session_but_cannot_write(
+    client: TestClient,
+    db_session: AsyncSession,
+    sample_data: tuple[Workspace, Peer],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A peer-scoped key may read sessions its peer belongs to (membership-based
+    cross-scope read), but not write to them. Non-member peer keys and session
+    keys on peer routes are denied. Exercises the real session_peers lookup."""
+    test_workspace, alice = sample_data
+    session_name = str(generate_nanoid())
+    base = f"/v3/workspaces/{test_workspace.name}/sessions/{session_name}"
+
+    # Setup with auth disabled: create the session with alice as an active
+    # member, then commit so the independent tracked_db session in auth() (which
+    # only sees committed rows) can resolve membership.
+    client.post(f"{base}/peers", json={alice.name: {}})
+    await db_session.commit()
+
+    # Enforce auth for the assertions below.
+    monkeypatch.setattr(settings.AUTH, "USE_AUTH", True)
+    monkeypatch.setattr(settings.AUTH, "JWT_SECRET", "test-secret")
+
+    # Member peer key: reads allowed.
+    client.headers["Authorization"] = (
+        f"Bearer {create_jwt(JWTParams(w=test_workspace.name, p=alice.name))}"
+    )
+    assert client.post(f"{base}/messages/list", json={}).status_code == 200
+    assert client.get(f"{base}/context").status_code == 200
+
+    # Member peer key: writes denied (write routes don't opt into member read).
+    assert (
+        client.post(
+            f"{base}/messages",
+            json={"messages": [{"content": "nope", "peer_id": alice.name}]},
+        ).status_code
+        == 401
+    )
+
+    # Non-member peer key: even reads denied.
+    client.headers["Authorization"] = (
+        f"Bearer {create_jwt(JWTParams(w=test_workspace.name, p='not-a-member'))}"
+    )
+    assert client.post(f"{base}/messages/list", json={}).status_code == 401
+
+    # Session key: no cross-scope access to peer routes.
+    client.headers["Authorization"] = (
+        f"Bearer {create_jwt(JWTParams(w=test_workspace.name, s=session_name))}"
+    )
+    assert (
+        client.get(
+            f"/v3/workspaces/{test_workspace.name}/peers/{alice.name}/card"
+        ).status_code
+        == 401
+    )
+
+
+@pytest.mark.asyncio
+async def test_member_peer_key_reads_only_own_session_peer_config(
+    client: TestClient,
+    db_session: AsyncSession,
+    sample_data: tuple[Workspace, Peer],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A member peer key may read its OWN per-session config but not a
+    co-member's. The route opts into member read, so without the in-handler
+    self-check alice could read bob's config."""
+    test_workspace, alice = sample_data
+    bob_name = str(generate_nanoid())
+    session_name = str(generate_nanoid())
+    base = f"/v3/workspaces/{test_workspace.name}/sessions/{session_name}"
+
+    # Create the session with alice and bob as active members; commit so the
+    # independent read-only tracked_db in auth() can resolve membership.
+    client.post(f"{base}/peers", json={alice.name: {}, bob_name: {}})
+    await db_session.commit()
+
+    monkeypatch.setattr(settings.AUTH, "USE_AUTH", True)
+    monkeypatch.setattr(settings.AUTH, "JWT_SECRET", "test-secret")
+
+    client.headers["Authorization"] = (
+        f"Bearer {create_jwt(JWTParams(w=test_workspace.name, p=alice.name))}"
+    )
+    # Own config: allowed.
+    assert client.get(f"{base}/peers/{alice.name}/config").status_code == 200
+    # Co-member's config: denied even though alice is a session member.
+    assert client.get(f"{base}/peers/{bob_name}/config").status_code == 401
 
 
 @pytest.mark.asyncio
@@ -942,6 +1227,51 @@ async def test_create_messages_with_file_too_large(
 
 
 @pytest.mark.asyncio
+async def test_upload_malformed_pdf_returns_422(
+    client: TestClient, db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
+):
+    """A truncated or garbage PDF is a bad upload (422), not a server error."""
+    test_workspace, test_peer = sample_data
+    test_session = models.Session(
+        workspace_name=test_workspace.name, name=str(generate_nanoid())
+    )
+    db_session.add(test_session)
+    await db_session.commit()
+
+    for payload in (b"", b"not a pdf", b"%PDF-1.4\n"):
+        response = client.post(
+            f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages/upload",
+            files={"file": ("a.pdf", payload, "application/pdf")},
+            data={"peer_id": test_peer.name},
+        )
+        assert response.status_code == 422, payload
+
+
+@pytest.mark.asyncio
+async def test_upload_form_field_failing_schema_returns_422(
+    client: TestClient, db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
+):
+    """Form fields are JSON-decoded before validation, so a well-formed value of
+    the wrong type (a list for metadata) must still be a 422."""
+    test_workspace, test_peer = sample_data
+    test_session = models.Session(
+        workspace_name=test_workspace.name, name=str(generate_nanoid())
+    )
+    db_session.add(test_session)
+    await db_session.commit()
+
+    response = client.post(
+        f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages/upload",
+        files={"file": ("a.txt", b"hello", "text/plain")},
+        data={"peer_id": test_peer.name, "metadata": "[]"},
+    )
+    assert response.status_code == 422, response.text
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["body", "metadata"]
+    assert "input" not in error
+
+
+@pytest.mark.asyncio
 async def test_create_message_with_timestamp(
     client: TestClient, db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
 ):
@@ -956,9 +1286,7 @@ async def test_create_message_with_timestamp(
     await db_session.commit()
 
     # Use a specific timestamp for testing
-    custom_timestamp = datetime.datetime(
-        2023, 1, 1, 12, 0, 0, tzinfo=datetime.timezone.utc
-    )
+    custom_timestamp = datetime.datetime(2023, 1, 1, 12, 0, 0, tzinfo=datetime.UTC)
 
     response = client.post(
         f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages",
@@ -1001,8 +1329,8 @@ async def test_create_message_without_timestamp_uses_default(
     db_session.add(test_session)
     await db_session.commit()
 
-    # Record time before request
-    before_request = datetime.datetime.now(datetime.timezone.utc)
+    # Pad the window to absorb client/Postgres clock skew under Docker.
+    before_request = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=1)
 
     response = client.post(
         f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages",
@@ -1017,8 +1345,7 @@ async def test_create_message_without_timestamp_uses_default(
         },
     )
 
-    # Record time after request
-    after_request = datetime.datetime.now(datetime.timezone.utc)
+    after_request = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=1)
 
     assert response.status_code == 201
     data = response.json()
@@ -1050,11 +1377,10 @@ async def test_create_batch_messages_with_mixed_timestamps(
     await db_session.commit()
 
     # Use specific timestamps for testing
-    timestamp1 = datetime.datetime(2023, 1, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)
-    timestamp2 = datetime.datetime(2023, 1, 2, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    timestamp1 = datetime.datetime(2023, 1, 1, 12, 0, 0, tzinfo=datetime.UTC)
+    timestamp2 = datetime.datetime(2023, 1, 2, 12, 0, 0, tzinfo=datetime.UTC)
 
-    # Record time before request for default timestamp
-    before_request = datetime.datetime.now(datetime.timezone.utc)
+    before_request = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=1)
 
     response = client.post(
         f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages",
@@ -1081,7 +1407,7 @@ async def test_create_batch_messages_with_mixed_timestamps(
         },
     )
 
-    after_request = datetime.datetime.now(datetime.timezone.utc)
+    after_request = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=1)
 
     assert response.status_code == 201
     data = response.json()
@@ -1124,8 +1450,7 @@ async def test_create_message_with_null_timestamp(
     db_session.add(test_session)
     await db_session.commit()
 
-    # Record time before request
-    before_request = datetime.datetime.now(datetime.timezone.utc)
+    before_request = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=1)
 
     response = client.post(
         f"/v3/workspaces/{test_workspace.name}/sessions/{test_session.name}/messages",
@@ -1141,7 +1466,7 @@ async def test_create_message_with_null_timestamp(
         },
     )
 
-    after_request = datetime.datetime.now(datetime.timezone.utc)
+    after_request = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=1)
 
     assert response.status_code == 201
     data = response.json()

@@ -10,17 +10,24 @@ for coordination.
 import asyncio
 import contextlib
 import logging
-from datetime import datetime, timedelta, timezone
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import sentry_sdk
 from pydantic import BaseModel
 from sqlalchemy import exists, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import models
 from src.config import settings
-from src.dependencies import tracked_db
+from src.dependencies import service_db
+from src.deriver.ingest_enqueue import has_pending_ingest
 from src.models import QueueItem
+from src.reconciler.backfill import BACKFILLS, Backfill, record_backfill_pending
+from src.reconciler.sync_vectors import has_pending_work
+from src.schemas import ReconcilerType
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +38,28 @@ class ReconcilerTask(BaseModel):
     name: str
     work_unit_key: str
     interval_seconds: int
+    payload: dict[str, Any]
+    # Enqueue is skipped when this returns False.
+    has_pending: Callable[[AsyncSession], Awaitable[bool]] | None = None
+
+
+def backfill_task(backfill: Backfill) -> ReconcilerTask:
+    """Reconciler task that runs one cycle of ``backfill``."""
+    return ReconcilerTask(
+        name=f"backfill_{backfill.name}",
+        work_unit_key=backfill.work_unit_key,
+        interval_seconds=backfill.interval_seconds,
+        payload=backfill.payload,
+        has_pending=backfill.has_pending,
+    )
 
 
 # Task intervals
 QUEUE_CLEANUP_INTERVAL_SECONDS = 12 * 3600  # 12 hours
+DREAM_HISTORY_PRUNE_INTERVAL_SECONDS = 12 * 3600  # 12 hours
+# Ingest records left `pending` (a request that died before enqueueing them, or
+# found the session fenced) are picked up this often.
+INGEST_ENQUEUE_INTERVAL_SECONDS = 60
 
 # Task registry - add new tasks here
 RECONCILER_TASKS: dict[str, ReconcilerTask] = {
@@ -42,12 +67,29 @@ RECONCILER_TASKS: dict[str, ReconcilerTask] = {
         name="sync_vectors",
         work_unit_key="reconciler:sync_vectors",
         interval_seconds=settings.VECTOR_STORE.RECONCILIATION_INTERVAL_SECONDS,
+        payload={"reconciler_type": ReconcilerType.SYNC_VECTORS.value},
+        has_pending=has_pending_work,
     ),
     "cleanup_queue": ReconcilerTask(
         name="cleanup_queue",
         work_unit_key="reconciler:cleanup_queue",
         interval_seconds=QUEUE_CLEANUP_INTERVAL_SECONDS,
+        payload={"reconciler_type": ReconcilerType.CLEANUP_QUEUE.value},
     ),
+    "enqueue_ingest": ReconcilerTask(
+        name="enqueue_ingest",
+        work_unit_key="reconciler:enqueue_ingest",
+        interval_seconds=INGEST_ENQUEUE_INTERVAL_SECONDS,
+        payload={"reconciler_type": ReconcilerType.ENQUEUE_INGEST.value},
+        has_pending=has_pending_ingest,
+    ),
+    "prune_dream_history": ReconcilerTask(
+        name="prune_dream_history",
+        work_unit_key="reconciler:prune_dream_history",
+        interval_seconds=DREAM_HISTORY_PRUNE_INTERVAL_SECONDS,
+        payload={"reconciler_type": ReconcilerType.PRUNE_DREAM_HISTORY.value},
+    ),
+    **{task.name: task for task in map(backfill_task, BACKFILLS.values())},
 }
 
 
@@ -112,7 +154,7 @@ class ReconcilerScheduler:
 
         self._shutdown_event.clear()
         # Initialize next run times to first interval
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for task_name, task in RECONCILER_TASKS.items():
             self._next_run[task_name] = now + timedelta(seconds=task.interval_seconds)
 
@@ -133,7 +175,7 @@ class ReconcilerScheduler:
 
         try:
             await asyncio.wait_for(self._scheduler_task, timeout=5.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("ReconcilerScheduler shutdown timed out, cancelling task")
             self._scheduler_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -145,14 +187,19 @@ class ReconcilerScheduler:
 
     async def _scheduler_loop(self) -> None:
         """
-        Main scheduler loop that enqueues tasks based on their intervals.
+        Main scheduler loop that enqueues tasks based on their intervals, and
+        refreshes the service-wide backfill gauge each pass.
 
         Each task has its own interval and the loop checks all tasks on each
-        iteration, enqueueing any that are due.
+        iteration, enqueueing any that are due. The loop sleeps until the next
+        task is due, so the gauge's refresh cadence tracks the SHORTEST task
+        interval.
         """
         try:
             while not self._shutdown_event.is_set():
-                now = datetime.now(timezone.utc)
+                now = datetime.now(UTC)
+
+                await record_backfill_pending()
 
                 # Check each task and enqueue if due
                 for task_name, task in RECONCILER_TASKS.items():
@@ -178,7 +225,7 @@ class ReconcilerScheduler:
                     next_task_time = min(self._next_run.values())
                     sleep_seconds = max(
                         1.0,  # At least 1 second to avoid busy loop
-                        (next_task_time - datetime.now(timezone.utc)).total_seconds(),
+                        (next_task_time - datetime.now(UTC)).total_seconds(),
                     )
                 else:
                     sleep_seconds = 60.0  # Default if no tasks
@@ -189,7 +236,7 @@ class ReconcilerScheduler:
                         timeout=sleep_seconds,
                     )
                     break  # Shutdown event was set
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     # Timeout means interval elapsed, continue loop
                     pass
 
@@ -210,7 +257,7 @@ class ReconcilerScheduler:
         Returns:
             True if a task was enqueued, False if skipped
         """
-        async with tracked_db("reconciler_enqueue") as db:
+        async with service_db("reconciler_enqueue") as db:
             # Check if task is already in progress
             in_progress_check = select(
                 exists(
@@ -242,12 +289,14 @@ class ReconcilerScheduler:
                 )
                 return False
 
+            if task.has_pending is not None and not await task.has_pending(db):
+                logger.debug("Task %s has nothing to do, skipping enqueue", task.name)
+                return False
+
             # Enqueue the task using ORM
             queue_item = QueueItem(
                 work_unit_key=task.work_unit_key,
-                payload={
-                    "reconciler_type": task.name,
-                },
+                payload=task.payload,
                 session_id=None,
                 task_type="reconciler",
                 workspace_name=None,
@@ -264,5 +313,5 @@ class ReconcilerScheduler:
                 )
                 return False
 
-            logger.info("Enqueued reconciler task: %s", task.name)
+            logger.debug("Enqueued reconciler task: %s", task.name)
             return True
