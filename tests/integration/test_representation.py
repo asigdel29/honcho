@@ -447,11 +447,12 @@ class TestPromptRepresentationConversion:
             prompt_rep,
             message_ids=[123],
             prompt_message_ids=["msg_public_id_123___"],
+            target_public_ids={"msg_public_id_123___"},
             session_name="test_session",
             created_at=timestamp,
         )
 
-        assert len(representation.explicit) == 2
+        assert len(representation.explicit) == 1
         # Deductive observations from PromptRepresentation are not converted
         # (they would be created directly by the Dreamer via the create_observations tool)
         assert len(representation.deductive) == 0
@@ -461,8 +462,6 @@ class TestPromptRepresentationConversion:
         assert representation.explicit[0].message_ids == [123]
         assert representation.explicit[0].source_message_ids == ["msg_public_id_123___"]
         assert representation.explicit[0].session_name == "test_session"
-        assert representation.explicit[1].content == "User works remotely"
-        assert representation.explicit[1].source_message_ids == []
         assert representation.explicit[0].created_at == timestamp
 
     async def test_empty_prompt_representation_conversion(self):
@@ -472,6 +471,7 @@ class TestPromptRepresentationConversion:
             empty_prompt_rep,
             message_ids=[1],
             prompt_message_ids=["msg_public_id_one___"],
+            target_public_ids={"msg_public_id_one___"},
             session_name="test",
             created_at=datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC),
         )

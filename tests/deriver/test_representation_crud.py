@@ -97,7 +97,7 @@ def test_prompt_representation_conversion():
     Therefore, from_prompt_representation only converts explicit observations.
     """
     pr = PromptRepresentation(
-        explicit=[ExplicitObservationBase(content="A")],
+        explicit=[ExplicitObservationBase(content="A", source_indices=[0])],
         # Deductive observations in PromptRepresentation are ignored by from_prompt_representation
         # because the Deriver only produces explicit observations
         # deductive=[
@@ -111,6 +111,7 @@ def test_prompt_representation_conversion():
         pr,
         message_ids=[1],
         prompt_message_ids=["msg_public_id_one___"],
+        target_public_ids={"msg_public_id_one___"},
         session_name="s",
         created_at=timestamp,
     )
@@ -150,6 +151,7 @@ def test_mixed_peer_source_indices_resolve_against_prompt_order(
             prompt_representation,
             message_ids=[20],
             prompt_message_ids=prompt_message_ids,
+            target_public_ids={messages[1].public_id},
             session_name="s",
             created_at=created_at,
         )

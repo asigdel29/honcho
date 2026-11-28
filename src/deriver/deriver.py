@@ -159,6 +159,17 @@ async def process_representation_tasks_batch(
     model_config = base_model_config
 
     message_ids = [m.id for m in messages if m.peer_name == observed]
+    target_public_ids = {m.public_id for m in messages if m.peer_name == observed}
+
+    def resolve_observations(content: PromptRepresentation) -> Representation:
+        return Representation.from_prompt_representation(
+            content,
+            message_ids,
+            prompt_message_ids,
+            target_public_ids,
+            latest_message.session_name,
+            latest_message.created_at,
+        )
 
     def refuse_degraded_empty(response: HonchoLLMCallResponse[Any]) -> None:
         """Raise inside the retried call so a truncated or filtered empty
@@ -169,11 +180,9 @@ async def process_representation_tasks_batch(
         if not isinstance(content, PromptRepresentation):
             # A provider refusal comes back as its text, not the model.
             parse_class = "content_filtered"
-        elif content.explicit:
-            return
         else:
             parse_class = degraded_response_parse_class(response)
-            if parse_class is None:
+            if parse_class is None or not resolve_observations(content).is_empty():
                 return
         raise EmptyRepresentationError.for_prompt(
             prompt,
@@ -233,13 +242,7 @@ async def process_representation_tasks_batch(
         )
 
     # Convert to Representation and save
-    observations = Representation.from_prompt_representation(
-        response.content,
-        message_ids,
-        prompt_message_ids,
-        latest_message.session_name,
-        latest_message.created_at,
-    )
+    observations = resolve_observations(response.content)
 
     agg_representation_result = crud.CreateDocumentsResult()
     successful_observer_count = 0

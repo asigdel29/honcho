@@ -194,7 +194,11 @@ def create_mock_deriver_response(
     """Create a mock LLM response for the deriver."""
     return HonchoLLMCallResponse(
         content=PromptRepresentation(
-            explicit=[ExplicitObservationBase(content="Test observation from deriver")],
+            explicit=[
+                ExplicitObservationBase(
+                    content="Test observation from deriver", source_indices=[0]
+                )
+            ],
         ),
         input_tokens=100,
         output_tokens=output_tokens,

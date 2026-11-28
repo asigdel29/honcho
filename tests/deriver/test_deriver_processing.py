@@ -5,6 +5,8 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, models
 from src.config import settings
@@ -25,8 +27,7 @@ class TestDeriverProcessing:
     """Test suite for deriver processing using the conftest fixtures"""
 
     async def test_cited_indices_resolve_to_batch_public_ids(self):
-        """source_indices are batch positions; the saved observation carries the
-        public ids of those messages, including a non-target context message."""
+        """Only a candidate citing Alice survives, with Bob's question as context."""
 
         def _message(row_id: int, public_id: str, peer: str) -> Mock:
             return Mock(
@@ -56,7 +57,14 @@ class TestDeriverProcessing:
                 explicit=[
                     ExplicitObservationBase(
                         source_indices=[1, 0, 7], content="alice chose SQLite"
-                    )
+                    ),
+                    ExplicitObservationBase(
+                        source_indices=[0, 2], content="alice prefers PostgreSQL"
+                    ),
+                    ExplicitObservationBase(content="uncited claim"),
+                    ExplicitObservationBase(
+                        source_indices=[-1, 7], content="bad indices"
+                    ),
                 ]
             ),
             input_tokens=10,
@@ -92,6 +100,7 @@ class TestDeriverProcessing:
             )
 
         assert len(saved) == 1
+        assert [item.content for item in saved[0].explicit] == ["alice chose SQLite"]
         observation = saved[0].explicit[0]
         assert observation.message_ids == [20]
         # Citation order is preserved; the out-of-range index is dropped.
@@ -99,6 +108,57 @@ class TestDeriverProcessing:
             "alice_picks____000020",
             "bob_asks_______000010",
         ]
+
+    async def test_replay_after_deleting_an_assistant_only_claim(
+        self,
+        client: TestClient,
+        db_session: AsyncSession,
+        sample_messages: list[models.Message],
+        fake_cache: Any,
+    ):
+        human, assistant, _ = sample_messages
+        human.content = 'The stored claim "I prefer tabs" is wrong. I prefer spaces.'
+        assistant.content = "You prefer tabs."
+        await db_session.commit()
+
+        path = f"/v3/workspaces/{human.workspace_name}/conclusions"
+        pair = {"observer_id": human.peer_name, "observed_id": human.peer_name}
+        bad_claim = f"{human.peer_name} prefers tabs."
+        good_claim = f"{human.peer_name} prefers spaces."
+        seed = client.post(path, json={"conclusions": [{**pair, "content": bad_claim}]})
+        assert seed.status_code == 201
+        bad_id = seed.json()[0]["id"]
+        assert client.delete(f"{path}/{bad_id}").status_code == 204
+        await fake_cache.clear()
+
+        response = HonchoLLMCallResponse(
+            content=PromptRepresentation(
+                explicit=[
+                    ExplicitObservationBase(source_indices=[1], content=bad_claim),
+                    ExplicitObservationBase(source_indices=[0], content=good_claim),
+                ]
+            ),
+            output_tokens=16,
+            finish_reasons=["stop"],
+        )
+        with patch(
+            "src.deriver.deriver.honcho_llm_call", new=AsyncMock(return_value=response)
+        ):
+            for _attempt in range(2):
+                await process_representation_tasks_batch(
+                    [human, assistant],
+                    None,
+                    observers=[human.peer_name],
+                    observed=human.peer_name,
+                    queue_item_message_ids=[human.id],
+                )
+
+        assert client.get(f"{path}/{bad_id}").status_code == 404
+        listed = client.post(f"{path}/list", json={"filters": pair})
+        assert listed.status_code == 200
+        records = listed.json()["items"]
+        assert [record["content"] for record in records] == [good_claim]
+        assert records[0]["source_message_ids"] == [human.public_id]
 
     async def test_process_representation_tasks_batch_uses_model_config(self):
         message = Mock(
@@ -200,6 +260,13 @@ class TestDeriverProcessing:
         [
             (PromptRepresentation(explicit=[]), "length", "truncated"),
             (PromptRepresentation(explicit=[]), "max_tokens", "truncated"),
+            (
+                PromptRepresentation(
+                    explicit=[ExplicitObservationBase(content="uncited")]
+                ),
+                "length",
+                "truncated",
+            ),
             (PromptRepresentation(explicit=[]), "content_filter", "content_filtered"),
             # An OpenAI refusal arrives as its text instead of the model.
             ("I can't help with that.", "stop", "content_filtered"),
@@ -237,7 +304,9 @@ class TestDeriverProcessing:
             ),
             HonchoLLMCallResponse(
                 content=PromptRepresentation(
-                    explicit=[ExplicitObservationBase(content="Has a dog")]
+                    explicit=[
+                        ExplicitObservationBase(content="Has a dog", source_indices=[0])
+                    ]
                 ),
                 output_tokens=4096,
                 finish_reasons=["length"],
@@ -283,7 +352,9 @@ class TestDeriverProcessing:
         mock_response = HonchoLLMCallResponse(
             content=PromptRepresentation(
                 explicit=[
-                    ExplicitObservationBase(content="The user has a dog named Rover")
+                    ExplicitObservationBase(
+                        content="The user has a dog named Rover", source_indices=[0]
+                    )
                 ]
             ),
             input_tokens=10,
@@ -340,7 +411,9 @@ class TestDeriverProcessing:
         mock_response = HonchoLLMCallResponse(
             content=PromptRepresentation(
                 explicit=[
-                    ExplicitObservationBase(content="The user has a dog named Rover")
+                    ExplicitObservationBase(
+                        content="The user has a dog named Rover", source_indices=[0]
+                    )
                 ]
             ),
             input_tokens=10,
@@ -405,7 +478,9 @@ class TestDeriverProcessing:
         mock_response = HonchoLLMCallResponse(
             content=PromptRepresentation(
                 explicit=[
-                    ExplicitObservationBase(content="The user has a dog named Rover")
+                    ExplicitObservationBase(
+                        content="The user has a dog named Rover", source_indices=[0]
+                    )
                 ]
             ),
             input_tokens=10,
@@ -716,7 +791,11 @@ class TestDeriverProcessing:
 
         mock_response = HonchoLLMCallResponse(
             content=PromptRepresentation(
-                explicit=[ExplicitObservationBase(content="alice says hello")]
+                explicit=[
+                    ExplicitObservationBase(
+                        content="alice says hello", source_indices=[0]
+                    )
+                ]
             ),
             input_tokens=10,
             output_tokens=5,
